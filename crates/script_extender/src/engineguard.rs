@@ -31,6 +31,8 @@
 //! 11. garrison_holder (0.48.1): removing a unit from a force whose holder is gone (post-battle
 //!    region abandon, crash exe+0x1a70740) skips the holder notifications. OPT-IN (guard_garrison_holder=1):
 //!    in game (12 Nov, test.4) the force left without a holder crashed later (exe+0x149f150), so it is off by default.
+//! 12-13 (0.49.1, crash.rs): siege_leave (exe+0x1b0c94a, an army leaving a siege whose target is gone; switch
+//!    guard_siege_leave) and battle_reader (exe+0x3902e1, battle-load reader with a NULL source; OPT-IN guard_battle_reader=1).
 //!
 //! cfg `engine_crash_guards` (default 1; 0 = none installed). Guard 2 is reachable from model code;
 //! it only changes what happens where vanilla would crash, but the key is in the sync tag anyway
@@ -506,6 +508,23 @@ unsafe fn install_uiexpr(base: usize) -> Result<(), String> {
 unsafe fn install_battle_building(base: usize) -> Result<(), String> {
     if !crate::build::hook_enabled("guard_battle_building") { return Err("off (guard_battle_building=0)".into()); }
     crate::crash::install_aca_guard(base)
+}
+
+/// 0.49.1: an army leaving a siege whose target is gone (exe+0x1b0c94a). Own switch guard_siege_leave.
+unsafe fn install_siege_leave(base: usize) -> Result<(), String> {
+    if !crate::build::hook_enabled("guard_siege_leave") { return Err("off (guard_siege_leave=0)".into()); }
+    crate::crash::install_siege_leave_guard(base)
+}
+
+/// 0.49.1: the battle-load reader with a NULL source (exe+0x3902e1). OPT-IN (guard_battle_reader=1): the "no data"
+/// result lands in a file-view object (+0x10) that other code reads directly, and no trace showed every reader copes
+/// with 0 (24 Nov, Batch1124 CrashReports siege_repro/PLAN.md).
+pub fn battle_reader_enabled() -> bool {
+    crate::build::config_value("guard_battle_reader").as_deref() == Some("1")
+}
+unsafe fn install_battle_reader(base: usize) -> Result<(), String> {
+    if !battle_reader_enabled() { return Err("off (opt-in: guard_battle_reader=1)".into()); }
+    crate::crash::install_battle_reader_guard(base)
 }
 
 // ---- stale court-screen selection list (UI use-after-free) -------------------------------------
@@ -1039,7 +1058,7 @@ pub fn install(t: &Table) {
     BASE.store(base, Ordering::Relaxed);
     // SAFETY: every guard verifies its bytes first and writes only with other threads frozen.
     unsafe {
-        let steps: [(&str, unsafe fn(usize) -> Result<(), String>); 13] = [
+        let steps: [(&str, unsafe fn(usize) -> Result<(), String>); 15] = [
             ("inactive_string", install_inactive_string),
             ("ceo_owner", install_ceo_owner),
             ("text_font", install_font),
@@ -1053,6 +1072,8 @@ pub fn install(t: &Table) {
             ("garrison_holder", install_garrison_holder),
             ("ui_expr", install_uiexpr),
             ("battle_building", install_battle_building),
+            ("siege_leave", install_siege_leave),
+            ("battle_reader", install_battle_reader),
         ];
         let mut ok = Vec::new();
         for (name, f) in steps {
@@ -1072,7 +1093,7 @@ pub unsafe fn register(l: *mut LuaState) {
 
 fn info() -> String {
     format!(
-        "inactive_string={};inactive_string_hits={};ceo_owner={};ceo_owner_hits={};text_font={};building_browser={};building_browser_hits={};weak_lock_hits={};clear_selection={};clear_selection_hits={};phase_record={};phase_record_hits={};payload_walk={};payload_walk_hits={};move_faction={};move_faction_hits={};cco_list_walk={};cco_list_walk_hits={};garrison_holder={};garrison_holder_hits={};ui_expr={};ui_expr_hits={};battle_building={};battle_building_hits={}",
+        "inactive_string={};inactive_string_hits={};ceo_owner={};ceo_owner_hits={};text_font={};building_browser={};building_browser_hits={};weak_lock_hits={};clear_selection={};clear_selection_hits={};phase_record={};phase_record_hits={};payload_walk={};payload_walk_hits={};move_faction={};move_faction_hits={};cco_list_walk={};cco_list_walk_hits={};garrison_holder={};garrison_holder_hits={};ui_expr={};ui_expr_hits={};battle_building={};battle_building_hits={};siege_leave={};siege_leave_hits={};battle_reader={};battle_reader_hits={}",
         INACTIVE.get().is_some_and(|d| d.is_enabled()) as u8, INACTIVE_HITS.load(Ordering::Relaxed),
         CEO_OWNER.get().is_some_and(|d| d.is_enabled()) as u8, CEO_OWNER_HITS.load(Ordering::Relaxed),
         FONT_PATCHED.load(Ordering::Relaxed) as u8,
@@ -1085,6 +1106,8 @@ fn info() -> String {
         (GARRISON_STUB.load(Ordering::Relaxed) != 0) as u8, GARRISON_HITS.load(Ordering::Relaxed),
         VT_INSTALLED.load(Ordering::Relaxed), VT_HITS.load(Ordering::Relaxed),
         crate::crash::aca_installed() as u8, crate::crash::ACA_HITS.load(Ordering::Relaxed),
+        crate::crash::siege_leave_installed() as u8, crate::crash::SIEGE_HITS.load(Ordering::Relaxed),
+        crate::crash::battle_reader_installed() as u8, crate::crash::READER_HITS.load(Ordering::Relaxed),
     )
 }
 

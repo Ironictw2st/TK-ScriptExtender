@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.49.1 (unreleased; branch guard/siege-leave, NOT built or tested in game)
+
+### Engine guards
+
+- Engine guard `siege_leave` (switch `guard_siege_leave`, default on): when an army leaves a siege whose target is gone
+  (FUN_141b0c930 reads the siege target with no NULL check, crash exe+0x1b0c94a NULL+0xc8 on end turn, thread 1574902985094463502),
+  a first vectored handler returns from the function through its own epilogue with 0. No caller uses the return value.
+  The stale siege link is left as it is.
+- Engine guard `battle_reader` (switch `guard_battle_reader`, OPT-IN, default off): the battle-load reader FUN_140390220 with a NULL
+  source (exe+0x3902e1, the deeper variant of the 0.49.0 `battle_building` race, thread 1573188305544290447) returns 0 and
+  releases its critical section. Opt-in because the result goes into a file-view object (+0x10) that other code reads
+  directly, and not every reader could be traced.
+- se_engine_guards_info: `siege_leave`, `siege_leave_hits`, `battle_reader`, `battle_reader_hits`.
+
 ## 0.49.0 (23 Nov 2026; = 0.48.1 + feat/battle-fixes + feat/creator (creator.29) + guard/uiexpr-aca + guard/mods-line + feat/secli-cv)
 
 ### Developer tools (off by default)

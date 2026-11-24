@@ -914,6 +914,159 @@ mod aca_tests {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 0.49.1 guards, same first-chance handler pattern as the battle_building guard above.
+//
+// (a) siege_leave (cfg guard_siege_leave, default 1). Crash exe+0x1B0C94A NULL+0xC8 (thread
+//     1574902985094463502, "end turn", 24 Nov 2026). FUN_141b0c930 = an army leaving a siege:
+//       0x1b0c945  call [rax+50h]        ; the siege's target
+//       0x1b0c948  xor ebx,ebx
+//       0x1b0c94a  mov rsi,[rax+0C8h]    ; <- AV, target NULL (the siege outlived its target)
+//     The sibling FUN_141b0c8f0 NULL-checks the same vcall. When rax == 0 at the faulting load,
+//     the handler jumps to the function's own epilogue at 0x1b0ca34 with rsi = 0 (= return 0):
+//       mov rbx,[rsp+60h] ; mov rax,rsi ; mov rsi,[rsp+68h] ; add rsp,50h ; pop rdi ; ret
+//     rsp at the fault equals rsp at the epilogue (no push in between). Nothing was written before
+//     the fault. All 4 callers (0x15e659d, 0x17bd2de, 0x17e2dd7, 0x1927793) ignore the return value.
+//     Effect: the stale siege link (this+0x78) stays. In the 24 Nov test (gift transfer) the engine
+//     cleared a dangling siege by itself at the next turn start, so this only removes the CTD.
+// (b) battle_reader (cfg guard_battle_reader, OPT-IN, default 0; installed by engineguard only when =1). Crash exe+0x3902E1 NULL read (thread
+//     1573188305544290447, battle start; the same battle-load race as 0xaca803/808, one call deeper).
+//     FUN_140390220 reads through a source object at [this+0x30] (r9) inside a critical section:
+//       0x3902e1  mov rax,[r9]           ; <- AV, source NULL
+//       0x3902e4  call [rax+8]
+//       0x3902e7  dec dword [r14] ; lea rcx,[r14+8] ; mov rbx,rax ; call [LeaveCriticalSection]
+//     When r9 == 0 the handler sets rax = 0 and resumes at 0x3902e7, so the lock is released and the
+//     function returns 0 (no data). The caller stores it into its result; whether every caller
+//     copes with 0 is NOT proven (needs a game check, like battle_building).
+// No logging inside the handlers (they can run on a loader fiber).
+const OFF_RSI: usize = 0xA8;
+const OFF_R9: usize = 0xC0;
+
+const SIEGE_FAULT: usize = 0x1b0c94a;
+const SIEGE_EPILOGUE: usize = 0x1b0ca34;
+/// FUN_141b0c930 + 0x00 .. + 0x2b (prologue, vcall, the faulting load, its NULL test)
+const SIEGE_ANCHOR_RVA: usize = 0x1b0c930;
+const SIEGE_ANCHOR: [u8; 43] = [
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x50, // prologue
+    0x48, 0x8b, 0x01, 0x48, 0x8b, 0xf9, 0xff, 0x50, 0x50, 0x33, 0xdb,                         // vcall +0x50; xor ebx,ebx
+    0x48, 0x8b, 0xb0, 0xc8, 0x00, 0x00, 0x00,                                                 // 94a mov rsi,[rax+0C8h]
+    0x48, 0x85, 0xf6, 0x74, 0x05, 0x48, 0x8b, 0x36, 0xeb, 0x03,
+];
+/// the epilogue the handler jumps to
+const SIEGE_EPILOGUE_BYTES: [u8; 19] = [0x48, 0x8b, 0x5c, 0x24, 0x60, 0x48, 0x8b, 0xc6, 0x48, 0x8b, 0x74, 0x24, 0x68, 0x48, 0x83, 0xc4, 0x50, 0x5f, 0xc3];
+
+const READER_FAULT: usize = 0x3902e1;
+const READER_RESUME: usize = 0x3902e7;
+/// 0x3902d4 .. 0x3902f7: mov rcx,r9 ; movups ; movups ; mov rax,[r9] ; call [rax+8] ; dec [r14] ; lea ; mov rbx,rax ; call [rip+..]
+const READER_ANCHOR_RVA: usize = 0x3902d4;
+const READER_ANCHOR: [u8; 35] = [
+    0x49, 0x8b, 0xc9, 0x0f, 0x10, 0x44, 0x24, 0x20, 0x0f, 0x11, 0x44, 0x24, 0x38,
+    0x49, 0x8b, 0x01, 0xff, 0x50, 0x08,                         // 2e1 mov rax,[r9] ; call [rax+8]
+    0x41, 0xff, 0x0e, 0x49, 0x8d, 0x4e, 0x08, 0x48, 0x8b, 0xd8, // 2e7 dec [r14] ; lea rcx,[r14+8] ; mov rbx,rax
+    0xff, 0x15, 0x31, 0x04, 0xeb, 0x02,                         // call [LeaveCriticalSection]
+];
+
+static SIEGE_BASE: AtomicUsize = AtomicUsize::new(0);
+pub static SIEGE_HITS: AtomicU64 = AtomicU64::new(0);
+static READER_BASE: AtomicUsize = AtomicUsize::new(0);
+pub static READER_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub fn siege_leave_installed() -> bool { SIEGE_BASE.load(Ordering::Relaxed) != 0 }
+pub fn battle_reader_installed() -> bool { READER_BASE.load(Ordering::Relaxed) != 0 }
+
+/// The new rip for an AV at `rip` when the guarded register is NULL, else None.
+fn siege_redirect(base: usize, rip: usize, rax: u64) -> Option<usize> {
+    if base == 0 || rip != base + SIEGE_FAULT || rax != 0 { return None; }
+    Some(base + SIEGE_EPILOGUE)
+}
+fn reader_redirect(base: usize, rip: usize, r9: u64) -> Option<usize> {
+    if base == 0 || rip != base + READER_FAULT || r9 != 0 { return None; }
+    Some(base + READER_RESUME)
+}
+
+unsafe extern "system" fn late_guards_veh(ep: *mut ExceptionPointers) -> i32 {
+    if ep.is_null() { return CONTINUE_SEARCH; }
+    let (rec, ctx) = ((*ep).record, (*ep).context);
+    if rec.is_null() || ctx.is_null() || (*rec).code != AV { return CONTINUE_SEARCH; }
+    let rip = ctx_get(&*ctx, OFF_RIP) as usize;
+    if let Some(to) = siege_redirect(SIEGE_BASE.load(Ordering::Relaxed), rip, ctx_get(&*ctx, OFF_RAX)) {
+        ctx_set(&mut *ctx, OFF_RSI, 0); // the epilogue returns rsi
+        ctx_set(&mut *ctx, OFF_RIP, to as u64);
+        SIEGE_HITS.fetch_add(1, Ordering::Relaxed);
+        return CONTINUE_EXECUTION;
+    }
+    if let Some(to) = reader_redirect(READER_BASE.load(Ordering::Relaxed), rip, ctx_get(&*ctx, OFF_R9)) {
+        ctx_set(&mut *ctx, OFF_RAX, 0); // "no data", then the function's own unlock + return
+        ctx_set(&mut *ctx, OFF_RIP, to as u64);
+        READER_HITS.fetch_add(1, Ordering::Relaxed);
+        return CONTINUE_EXECUTION;
+    }
+    CONTINUE_SEARCH
+}
+
+static LATE_VEH: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn anchor_ok(p: usize, want: &[u8]) -> bool {
+    readable(p, want.len()) && core::slice::from_raw_parts(p as *const u8, want.len()) == want
+}
+
+unsafe fn ensure_late_veh() -> Result<(), String> {
+    if LATE_VEH.load(Ordering::Relaxed) != 0 { return Ok(()); }
+    let h = AddVectoredExceptionHandler(1, late_guards_veh);
+    if h.is_null() { return Err("AddVectoredExceptionHandler failed".into()); }
+    LATE_VEH.store(h as usize, Ordering::Relaxed);
+    Ok(())
+}
+
+/// guard_siege_leave: both the function head and the epilogue must match before arming.
+pub(crate) unsafe fn install_siege_leave_guard(base: usize) -> Result<(), String> {
+    if siege_leave_installed() { return Err("already installed".into()); }
+    if !anchor_ok(base + SIEGE_ANCHOR_RVA, &SIEGE_ANCHOR) { return Err(format!("bytes at {:#x} differ", base + SIEGE_ANCHOR_RVA)); }
+    if !anchor_ok(base + SIEGE_EPILOGUE, &SIEGE_EPILOGUE_BYTES) { return Err(format!("epilogue at {:#x} differs", base + SIEGE_EPILOGUE)); }
+    SIEGE_BASE.store(base, Ordering::Relaxed);
+    if let Err(e) = ensure_late_veh() { SIEGE_BASE.store(0, Ordering::Relaxed); return Err(e); }
+    Ok(())
+}
+
+/// guard_battle_reader: the whole fault-to-unlock run must match before arming.
+pub(crate) unsafe fn install_battle_reader_guard(base: usize) -> Result<(), String> {
+    if battle_reader_installed() { return Err("already installed".into()); }
+    if !anchor_ok(base + READER_ANCHOR_RVA, &READER_ANCHOR) { return Err(format!("bytes at {:#x} differ", base + READER_ANCHOR_RVA)); }
+    READER_BASE.store(base, Ordering::Relaxed);
+    if let Err(e) = ensure_late_veh() { READER_BASE.store(0, Ordering::Relaxed); return Err(e); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod late_guard_tests {
+    use super::*;
+    #[test]
+    fn anchors_line_up() {
+        // the faulting load sits at +0x1a of the function, inside the anchor
+        assert_eq!(SIEGE_ANCHOR_RVA + 0x1a, SIEGE_FAULT);
+        assert_eq!(&SIEGE_ANCHOR[0x1a..0x1d], &[0x48, 0x8b, 0xb0]);
+        // the epilogue returns rsi (mov rax,rsi) and gives back the 0x50 frame
+        assert_eq!(&SIEGE_EPILOGUE_BYTES[5..8], &[0x48, 0x8b, 0xc6]);
+        assert_eq!(&SIEGE_EPILOGUE_BYTES[13..17], &[0x48, 0x83, 0xc4, 0x50]);
+        // reader: fault at +0xd of the anchor, resume at +0x13 (after mov rax,[r9] + call [rax+8])
+        assert_eq!(READER_ANCHOR_RVA + 0xd, READER_FAULT);
+        assert_eq!(READER_ANCHOR_RVA + 0x13, READER_RESUME);
+        assert_eq!(&READER_ANCHOR[0xd..0x13], &[0x49, 0x8b, 0x01, 0xff, 0x50, 0x08]);
+        assert_eq!(&READER_ANCHOR[0x13..0x16], &[0x41, 0xff, 0x0e]);
+    }
+    #[test]
+    fn redirect_only_null_at_the_site() {
+        let b = 0x1_4000_0000usize;
+        assert_eq!(siege_redirect(b, b + SIEGE_FAULT, 0), Some(b + SIEGE_EPILOGUE));
+        assert_eq!(siege_redirect(b, b + SIEGE_FAULT, 0x1234), None); // a non-NULL target faulting is not ours
+        assert_eq!(siege_redirect(b, b + SIEGE_FAULT + 7, 0), None);
+        assert_eq!(siege_redirect(0, SIEGE_FAULT, 0), None);
+        assert_eq!(reader_redirect(b, b + READER_FAULT, 0), Some(b + READER_RESUME));
+        assert_eq!(reader_redirect(b, b + READER_FAULT, 0x10), None);
+        assert_eq!(reader_redirect(b, b + ACA_SITE_1, 0), None);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

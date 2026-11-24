@@ -2445,6 +2445,8 @@ values optionally quoted; an unknown key is logged and ignored.
 | `guard_cco_list_walk` | `1` (DLL 0.48.1+) | `0` leaves out the `cco_list_walk` engine guard (needs `engine_crash_guards=1`); in the version lock |
 | `guard_ui_expr` | `1` (DLL 0.49.0+) | `0` leaves out the `ui_expr` engine guard (UI expression evaluator on a freed context, exe+0x577ca0 / 0x577c3f; needs `engine_crash_guards=1`); in the version lock |
 | `guard_battle_building` | `1` (DLL 0.49.0+) | `0` leaves out the `battle_building` engine guard (battle-map building loader race, exe+0xaca803 / 0xaca808; needs `engine_crash_guards=1`); in the version lock |
+| `guard_siege_leave` | `1` (DLL 0.49.1+) | `0` leaves out the `siege_leave` engine guard (an army leaving a siege whose target is gone, exe+0x1b0c94a: the leave-siege step returns early instead of reading NULL+0xc8; needs `engine_crash_guards=1`); in the version lock |
+| `guard_battle_reader` | `0` (DLL 0.49.1+, opt-in) | `1` installs the `battle_reader` engine guard (battle-load reader with a NULL source, exe+0x3902e1, the deeper variant of the battle_building race: returns "no data" and releases its lock; needs `engine_crash_guards=1`); in the version lock |
 | `guard_mods_line` | `1` (DLL 0.49.0+) | `0` leaves out the `mods_line` repair (also off with `engine_crash_guards=0`). Runs before the game has a Lua state and changes no simulation, so it is not in the version lock |
 | `guard_garrison_holder` | `0` (DLL 0.48.1+) | `1` installs the experimental `garrison_holder` engine guard (needs `engine_crash_guards=1`); in the version lock |
 | `cai_null_guard` | `1` (DLL 0.46.0-sepatches.1+) | null guard on three AI call sites (`se.diag.sepatches`); in the version lock; `0` = off |
