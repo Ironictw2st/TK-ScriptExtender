@@ -11,6 +11,14 @@
 //!   se_library_delete(kind, id)     -> true | nil, msg      (the file moves to <folder>\.deleted\, kept
 //!                                                            for undo; the newest 50 are kept)
 //! kind = "characters" | "factions"; id = 1..64 chars [A-Za-z0-9_-]; text <= 256 KB, UTF-8.
+//!
+//! CreatorHub (27 Nov 2026): three more kinds, same rules, own folders:
+//!   "careers" -> 190E_careers\, "items" -> 190E_items\ (library entries made without a character)
+//!   "exports" -> 190E_exports\ (export bundles the player shares; Import lists this folder)
+//!   "collections" -> 190E_collections\ (CreatorHub v3: named sets of entries, switched on / off together)
+//!   "skilltrees" -> 190E_skilltrees\ (CreatorHub v4.6: named custom skill trees, copied onto characters)
+//!   se_library_open_folder(kind) -> true | nil, msg   (opens that kind's folder in Explorer, on a click; a kind,
+//!                                                       never a path)
 
 use crate::log;
 use crate::lua::{self, LuaState};
@@ -26,6 +34,7 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_library_list", se_library_list);
     lua::set_global_fn(l, "se_library_read", se_library_read);
     lua::set_global_fn(l, "se_library_delete", se_library_delete);
+    lua::set_global_fn(l, "se_library_open_folder", se_library_open_folder);
 }
 
 fn tw_root() -> Option<PathBuf> {
@@ -33,12 +42,21 @@ fn tw_root() -> Option<PathBuf> {
     Some(PathBuf::from(appdata).join("The Creative Assembly").join("ThreeKingdoms"))
 }
 
+pub fn sub_folder(kind: &str) -> Option<&'static str> {
+    match kind {
+        "characters" => Some("190E_characters"),
+        "factions" => Some("190E_factions"),
+        "careers" => Some("190E_careers"),
+        "items" => Some("190E_items"),
+        "exports" => Some("190E_exports"),
+        "collections" => Some("190E_collections"),
+        "skilltrees" => Some("190E_skilltrees"),
+        _ => None,
+    }
+}
+
 fn folder(kind: &str) -> Result<PathBuf, String> {
-    let sub = match kind {
-        "characters" => "190E_characters",
-        "factions" => "190E_factions",
-        _ => return Err("kind must be \"characters\" or \"factions\"".into()),
-    };
+    let sub = sub_folder(kind).ok_or("kind must be characters, factions, careers, items, exports, collections or skilltrees")?;
     let d = tw_root().ok_or("APPDATA not set")?.join(sub);
     std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {sub}: {e}"))?;
     Ok(d)
@@ -104,6 +122,11 @@ pub fn delete(kind: &str, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn open_folder(kind: &str) -> Result<(), String> {
+    let d = folder(kind)?;
+    std::process::Command::new("explorer.exe").arg(&d).spawn().map(|_| ()).map_err(|e| format!("open {kind}: {e}"))
+}
+
 unsafe fn finish(l: *mut LuaState, name: &str, r: Result<Option<String>, String>) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     match r {
@@ -135,6 +158,13 @@ unsafe extern "C" fn se_library_delete(l: *mut LuaState) -> c_int {
     let r = delete(&k, &id).map(|_| None);
     if r.is_ok() { log!("se_library_delete: {k}/{id} (kept in .deleted)"); }
     finish(l, "se_library_delete", r)
+}
+
+unsafe extern "C" fn se_library_open_folder(l: *mut LuaState) -> c_int {
+    let k = lua::to_str(l, 1);
+    let r = open_folder(&k).map(|_| None);
+    if r.is_ok() { log!("se_library_open_folder: {k}"); }
+    finish(l, "se_library_open_folder", r)
 }
 
 #[cfg(test)]
@@ -170,6 +200,32 @@ mod tests {
             assert!(read("characters", "zhao_yun").is_err());
             assert!(delete("characters", "zhao_yun").is_err());
             assert_eq!(list("factions").unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn hub_kinds() {
+        with_tmp_appdata(|| {
+            for k in ["careers", "items", "exports", "collections", "skilltrees"] {
+                save(k, "test_one", "kind=x
+v=1
+").unwrap();
+                assert_eq!(list(k).unwrap(), vec!["test_one".to_string()]);
+                assert_eq!(read(k, "test_one").unwrap(), "kind=x
+v=1
+");
+                assert!(save(k, "../escape", "").is_err());
+                delete(k, "test_one").unwrap();
+                assert!(list(k).unwrap().is_empty());
+            }
+            // each kind has its own folder: an item never shows up as a character
+            save("items", "same_id", "a").unwrap();
+            assert!(read("characters", "same_id").is_err());
+            assert_eq!(sub_folder("items"), Some("190E_items"));
+            assert_eq!(sub_folder("skilltrees"), Some("190E_skilltrees"));
+            assert_eq!(sub_folder("weapons"), None);
+            assert!(open_folder("weapons").is_err());
+            assert!(open_folder("..").is_err());
         });
     }
 }

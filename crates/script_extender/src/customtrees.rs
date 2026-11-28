@@ -1,10 +1,10 @@
 //! Creator S8: player-made skill trees (notes/skill_trees.md).
 //!
-//! creatormech ships 64 custom node sets `190e_custom_skillset_<nn>` (nn 01..64) with 18 nodes each,
+//! creatormech ships 100 custom node sets `190e_custom_skillset_<nn>` (nn 01..100; 65..100 added 28 Nov) with 18 nodes each,
 //! `190e_custom_skillset_<nn>_<ii>` (ii 01..18), defaulting to the vanilla fire general's skills.
 //! A player tree overrides some nodes' skills. The SE owns slot allocation (portrait rules):
 //!   - same definition (hash over the sorted ii=skill pairs) -> its slot; new -> a never-used slot;
-//!   - a used slot is never redefined (an older save's leader may use it); refused when all 64 used.
+//!   - a used slot is never redefined (an older save's leader may use it); refused when all SLOTS (100) used.
 //! Manifest: %APPDATA%\The Creative Assembly\ThreeKingdoms\190e_custom_skilltrees.txt, one line per
 //! slot: `nn<TAB>hash<TAB>class<TAB>ii=skill,ii=skill,...`.
 //!
@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 type P = *mut c_void;
 type Build = unsafe extern "C" fn(P, P, P, P, P, P, usize, u8, u8, P) -> usize;
 
-const SLOTS: u32 = 64;
+const SLOTS: u32 = 100;   // creatorhub v4.8 (28 Nov, user): 64 -> 100; needs the data with skillset_65..100
 const NODES: u32 = 18;
 const NODE_SKILL: usize = 0x78;
 
@@ -83,6 +83,7 @@ pub fn install(t: &Table) {
 
 pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_custom_skill_tree_define", se_custom_skill_tree_define);
+    lua::set_global_fn(l, "se_custom_skill_tree_usage", se_custom_skill_tree_usage);
 }
 
 unsafe extern "C" fn build_detour(t: P, fac: P, set: P, a: P, b: P, c: P, d: usize, e: u8, f: u8, g: P) -> usize {
@@ -218,6 +219,15 @@ unsafe fn apply_manifest(fns: &Fns, db: usize) -> usize {
 }
 
 /// se_custom_skill_tree_define(spec "ii=skill,...", class_key) -> "190e_custom_skillset_<nn>", nn | nil, msg
+/// creatorhub v4.6 (27 Nov), READ-ONLY: se_custom_skill_tree_usage() -> used, total (the manifest's defined slots of SLOTS)
+unsafe extern "C" fn se_custom_skill_tree_usage(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let used = load_manifest().len() as u32;
+    (api.pushinteger)(l, used.min(SLOTS) as _);
+    (api.pushinteger)(l, SLOTS as _);
+    2
+}
+
 unsafe extern "C" fn se_custom_skill_tree_define(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let spec = lua::to_str(l, 1);

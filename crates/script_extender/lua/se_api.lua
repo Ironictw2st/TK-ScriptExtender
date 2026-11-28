@@ -81,7 +81,7 @@ function se.frontend.version()
 	return se.version()
 end
 -- se.frontend.has(feature) -> true when a creator native is present ("character_name", ...)
-local CREATOR_NATIVES = { character_name = "se_char_name_set", faction_name = "se_faction_name_set", faction_flag = "se_faction_flag_set", faction_colours = "se_faction_colours_set", custom_portraits = "se_custom_portrait_install", library = "se_library_save", skill_trees = "se_skill_tree_set", custom_skill_trees = "se_custom_skill_tree_define", custom_item_look = "se_custom_item_look", ceo_effects = "se_ceo_fx_set", loc_text = "se_loc_set", character_art = "se_char_art2", character_age = "se_char_birth_get" }
+local CREATOR_NATIVES = { character_name = "se_char_name_set", faction_name = "se_faction_name_set", faction_flag = "se_faction_flag_set", faction_colours = "se_faction_colours_set", custom_portraits = "se_custom_portrait_install", library = "se_library_save", library_hub = "se_library_open_folder", skill_trees = "se_skill_tree_set", custom_skill_trees = "se_custom_skill_tree_define", custom_item_look = "se_custom_item_look", ceo_effects = "se_ceo_fx_set", loc_text = "se_loc_set", character_art = "se_char_art2", character_age = "se_char_birth_get" }
 function se.frontend.has(feature)
 	-- Lua-side helpers: present when this module defines them (the DLL embeds the module)
 	if feature == "creator_reapply" then
@@ -136,9 +136,16 @@ function se.frontend.library_delete(kind, id)
 	local f, e = libnative("se_library_delete"); if not f then return nil, e end
 	return f(type(kind) == "string" and kind or "", type(id) == "string" and id or "")
 end
+-- CreatorHub (27 Nov 2026): kinds "careers" | "items" | "exports" work with the four natives above (folders
+-- 190E_careers\, 190E_items\, 190E_exports\); has("library_hub") is true when this DLL has them.
+-- se.frontend.library_open_folder(kind) -> true | nil, msg   (opens the kind's folder in Explorer)
+function se.frontend.library_open_folder(kind)
+	local f, e = libnative("se_library_open_folder"); if not f then return nil, e end
+	return f(type(kind) == "string" and kind or "")
+end
 -- se.frontend.define_custom_skill_tree(cells, class_key) -> "190e_custom_skillset_<nn>", nn | nil, msg
 -- cells = { { layout_index (1..18), skill_key }, ... }. The SE allocates the slot: the same cells
--- reuse their slot, new cells get a never-used slot, a used slot is never redefined (64 slots).
+-- reuse their slot, new cells get a never-used slot, a used slot is never redefined (100 slots since creatorhub v4.8).
 -- Apply in the campaign with se.modify.character_skill_tree(cqi, "190e_custom_skillset_<nn>").
 function se.frontend.define_custom_skill_tree(cells, class_key)
 	local f = G("se_custom_skill_tree_define")
@@ -152,6 +159,13 @@ function se.frontend.define_custom_skill_tree(cells, class_key)
 		parts[#parts + 1] = string.format("%d=%s", i, k)
 	end
 	return f(table.concat(parts, ","), type(class_key) == "string" and class_key or "")
+end
+
+-- creatorhub v4.6: se.frontend.custom_skill_tree_usage() -> used, total (custom skill tree slots) | nil, msg
+function se.frontend.custom_skill_tree_usage()
+	local f = G("se_custom_skill_tree_usage")
+	if type(f) ~= "function" then return nil, "native se_custom_skill_tree_usage is not available" end
+	return f()
 end
 
 -- se.frontend.install_custom_portrait(file_name) -> art_key ("190e_custom_portrait_<slot>"), slot | nil, msg
@@ -1556,6 +1570,27 @@ function se.modify.custom_item_look(slot_key, source_key)
 	local f, e = any_faction_q()
 	if not f then return false, e end
 	return se_custom_item_look(f, slot_key, source_key)
+end
+
+-- S8 items (creatorhub 28 Nov): the card ICON is the CEO node's icon_path, baked into the ccd, so
+-- custom_item_look never changes it. se.query.ceo_icon_probe(cqi, needle) -> report (read only):
+-- the records reachable from the character's CEO container holding a string containing needle.
+function se.query.ceo_icon_probe(cqi, needle)
+	local okn, err = need("se_ceo_icon_probe")
+	if not okn then return nil, err end
+	local q, e = se.character(cqi)
+	if not q then return nil, e end
+	return se_ceo_icon_probe(q, num(cqi), tostring(needle or ""))
+end
+-- se.modify.ceo_node_icon(cqi, ceo_key, icon_path) -> ok, msg : the node icon of a 190e_custom_ CEO the
+-- character holds (shared by every holder of that key). Process-wide: re-apply every session.
+function se.modify.ceo_node_icon(cqi, ceo_key, icon)
+	local okn, err = need("se_ceo_node_icon_set")
+	if not okn then return false, err end
+	if creator_mp() then return false, "ceo_node_icon: single player only" end
+	local q, e = se.character(cqi)
+	if not q then return false, e end
+	return se_ceo_node_icon_set(q, num(cqi), tostring(ceo_key or ""), tostring(icon or ""))
 end
 
 -- Character art (S3). The art set is CHARACTER+0x548, resolved through the model's art map from a

@@ -81,9 +81,12 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_loc_get", se_loc_get);
     lua::set_global_fn(l, "se_loc_set", se_loc_set);
     lua::set_global_fn(l, "se_item_rows", se_item_rows);
+    lua::set_global_fn(l, "se_item_raw", se_item_raw);
     lua::set_global_fn(l, "se_custom_item_look", se_custom_item_look);
     lua::set_global_fn(l, "se_skill_tree_info", se_skill_tree_info);
     lua::set_global_fn(l, "se_skill_tree_set", se_skill_tree_set);
+    lua::set_global_fn(l, "se_ceo_icon_probe", se_ceo_icon_probe);
+    lua::set_global_fn(l, "se_ceo_node_icon_set", se_ceo_node_icon_set);
 }
 
 #[link(name = "kernel32")]
@@ -904,7 +907,7 @@ unsafe extern "C" fn se_loc_set(l: *mut LuaState) -> c_int {
         let lf = LOC.get().ok_or("loc table missing")?;
         let e = ENGINE.get().ok_or("engine table missing")?;
         if !custom_loc_key(&key) { return Err("only loc keys containing 190e_custom_ may be written".into()); }
-        if text.chars().count() > 120 || text.chars().any(|c| c.is_control()) { return Err("text must be at most 120 characters, no control characters".into()); }
+        if text.chars().count() > 600 || text.chars().any(|c| c.is_control()) { return Err("text must be at most 600 characters, no control characters".into()); }
         let t = loc_table(l)?;
         let mut c = key.as_bytes().to_vec(); c.push(0);
         let ks: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
@@ -1006,7 +1009,10 @@ unsafe extern "C" fn se_item_rows(l: *mut LuaState) -> c_int {
             }
             if direct || !via.is_empty() {
                 hits += 1;
-                let fs: Vec<String> = fields.iter().map(|(o, s)| format!("+{o:#x}='{s}'")).collect();
+                let mut fs: Vec<String> = fields.iter().map(|(o, s)| format!("+{o:#x}='{s}'")).collect();
+                if which == "variants" && readable(rec, VAR_ROW) {
+                    fs.insert(0, match row_mode(rec) { Some((o, m)) => format!("mode@+{o:#x}={m}"), None => "mode=?".into() });
+                }
                 out.push_str(&format!(" | row {i} rec {rec:#x} vt {:#x}{via}: {}", rq(rec), fs.join(" ")));
                 if hits >= 4 { break; }
             }
@@ -1016,6 +1022,48 @@ unsafe extern "C" fn se_item_rows(l: *mut LuaState) -> c_int {
     })();
     match out {
         Ok(s) => { log!("se_item_rows: {s}"); lua::push_str(l, &s); 1 }
+        Err(e) => { (api.pushnil)(l); lua::push_str(l, &e); 2 }
+    }
+}
+
+/// creatorhub 27 Nov, READ-ONLY probe: se_item_raw(q_faction, ceo_key) -> each variants row whose key (+8) is
+/// ceo_key, as its 0x90 bytes in qwords; for a qword that is a readable pointer, the Strings at ptr+8 / ptr+0x10.
+/// Finds the game_mode field (compare the historical and romance rows of one CEO).
+unsafe extern "C" fn se_item_raw(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let key = lua::to_str(l, 2);
+    let out = (|| -> Result<String, String> {
+        let it = ITEMS.get().ok_or("items table missing")?;
+        let f = crate::progression::faction_from_arg(l, 1)?;
+        let model = rq(rq(f + 0x288) + 0x78);
+        if model == 0 || !readable(model + 0x3b38, 8) { return Err("no model".into()); }
+        let db = (it.db_get)((model + 0x3b38) as P);
+        if db.is_null() { return Err("no db".into()); }
+        let rows = table_rows((it.variants)(db) as usize);
+        let mut out = String::new();
+        for r in rows.iter().copied().filter(|r| readable(*r, VAR_ROW) && string_at(r + 8, false) == key) {
+            out.push_str(&format!("row {r:#x}:"));
+            let mut o = 0usize;
+            while o + 8 <= VAR_ROW {
+                let q = rq(r + o);
+                out.push_str(&format!(" +{o:#x}={q:#x}"));
+                if q > 0x10000 && (q >> 60) == 0 && readable(q, 0x20) {
+                    let a = string_at(q + 8, false);
+                    let b = string_at(q + 0x10, false);
+                    let ok = |s: &String| !s.is_empty() && !s.starts_with('<') && s.len() < 120 && s.bytes().all(|c| (0x20..0x7f).contains(&c));
+                    if ok(&a) { out.push_str(&format!("['{a}'")); } else { out.push('['); }
+                    if ok(&b) { out.push_str(&format!("|'{b}'")); }
+                    out.push(']');
+                }
+                o += 8;
+            }
+            out.push_str(" ;; ");
+        }
+        if out.is_empty() { return Err(format!("no variants row keyed '{key}'")); }
+        Ok(out)
+    })();
+    match out {
+        Ok(s) => { log!("se_item_raw: {s}"); lua::push_str(l, &s); 1 }
         Err(e) => { (api.pushnil)(l); lua::push_str(l, &e); 2 }
     }
 }
@@ -1175,6 +1223,51 @@ unsafe fn table_rows(table: usize) -> Vec<usize> {
     v
 }
 
+/// creatorhub 27 Nov: a variant row's game mode = the game-mode record pointer at +0x60. se_item_raw in game
+/// (target3, Romance 190): the historical and romance rows of one CEO differ only in the melee weapon (+0x38,
+/// general_* vs hero_*) and +0x60, one of two adjacent records (0x20 apart), each always paired with the same
+/// weapon kind; the record has no String key, so the mode is compared by pointer identity. Returns (0x60, "0x..").
+/// None = not a readable pointer (unknown layout; the caller falls back).
+const VAR_MODE_AT: usize = 0x60;
+unsafe fn row_mode(rec: usize) -> Option<(usize, String)> {
+    let p = rq(rec + VAR_MODE_AT);
+    if p > 0x10000 && (p >> 60) == 0 && readable(p, 8) { Some((VAR_MODE_AT, format!("{p:#x}"))) } else { None }
+}
+
+/// For each slot row, the index of the source row with the SAME game mode. None (caller falls back to the old
+/// index pairing) unless every row has a mode, all at one offset, slot modes are distinct, and each is in the source.
+fn pair_by_mode(src: &[Option<(usize, String)>], dst: &[Option<(usize, String)>]) -> Option<Vec<usize>> {
+    let off = src.first()?.as_ref()?.0;
+    if src.iter().chain(dst.iter()).any(|m| m.as_ref().map(|x| x.0) != Some(off)) { return None; }
+    let mut out = Vec::with_capacity(dst.len());
+    for (i, d) in dst.iter().enumerate() {
+        let dm = &d.as_ref()?.1;
+        if dst[..i].iter().any(|x| x.as_ref().map(|y| &y.1) == Some(dm)) { return None; }
+        out.push(src.iter().position(|s| s.as_ref().map(|y| &y.1) == Some(dm))?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod mode_pair_tests {
+    use super::pair_by_mode;
+    fn m(o: usize, s: &str) -> Option<(usize, String)> { Some((o, s.to_string())) }
+    #[test]
+    fn same_order() { assert_eq!(pair_by_mode(&[m(0x18, "historical"), m(0x18, "romance")], &[m(0x18, "historical"), m(0x18, "romance")]), Some(vec![0, 1])); }
+    #[test]
+    fn crossed_order() { assert_eq!(pair_by_mode(&[m(0x18, "romance"), m(0x18, "historical")], &[m(0x18, "historical"), m(0x18, "romance")]), Some(vec![1, 0])); }
+    #[test]
+    fn missing_mode_falls_back() { assert_eq!(pair_by_mode(&[m(0x18, "historical")], &[m(0x18, "historical"), m(0x18, "romance")]), None); }
+    #[test]
+    fn unknown_layout_falls_back() { assert_eq!(pair_by_mode(&[None, None], &[m(0x18, "historical"), m(0x18, "romance")]), None); }
+    #[test]
+    fn offsets_differ_falls_back() { assert_eq!(pair_by_mode(&[m(0x18, "historical"), m(0x20, "romance")], &[m(0x18, "historical"), m(0x18, "romance")]), None); }
+    #[test]
+    fn duplicate_slot_modes_fall_back() { assert_eq!(pair_by_mode(&[m(0x18, "historical"), m(0x18, "romance")], &[m(0x18, "romance"), m(0x18, "romance")]), None); }
+    #[test]
+    fn empty_source() { assert_eq!(pair_by_mode(&[], &[m(0x18, "romance")]), None); }
+}
+
 /// true when [from, to) of `rec` contains something that looks like a heap String with text
 unsafe fn has_heap_string(rec: usize, from: usize, to: usize) -> bool {
     let mut o = from;
@@ -1214,13 +1307,24 @@ unsafe extern "C" fn se_custom_item_look(l: *mut LuaState) -> c_int {
         let mut copied_rows = 0usize;
         if !drows.is_empty() {
             if srows.is_empty() { return Err(format!("'{src}' has no equipment variant rows to copy into '{slot}'")); }
+            // pair rows by game mode (creatorhub 27 Nov: table order differs between CEOs, so index pairing gave a
+            // romance slot the source's historical weapon); unknown layout -> log + the old index pairing
+            let smodes: Vec<_> = srows.iter().map(|r| row_mode(*r)).collect();
+            let dmodes: Vec<_> = drows.iter().map(|r| row_mode(*r)).collect();
+            let pick: Vec<usize> = match pair_by_mode(&smodes, &dmodes) {
+                Some(p) => p,
+                None => {
+                    log!("se_custom_item_look: '{slot}' <- '{src}': game modes not matched (src {smodes:?}, slot {dmodes:?}); pairing by row order");
+                    (0..drows.len()).map(|i| i.min(srows.len() - 1)).collect()
+                }
+            };
             for (i, d) in drows.iter().enumerate() {
-                let s = srows[i.min(srows.len() - 1)];
+                let s = srows[pick[i]];
                 if rq(*d) != rq(s) { return Err("row types differ; refusing".into()); }
                 if has_heap_string(s, VAR_COPY_FROM, VAR_ROW) { return Err(format!("source row of '{src}' holds text fields in the copied range; refusing")); }
             }
             for (i, d) in drows.iter().enumerate() {
-                let s = srows[i.min(srows.len() - 1)];
+                let s = srows[pick[i]];
                 core::ptr::copy_nonoverlapping((s + VAR_COPY_FROM) as *const u8, (d + VAR_COPY_FROM) as *mut u8, VAR_ROW - VAR_COPY_FROM);
             }
             copied_rows = drows.len();
@@ -1252,4 +1356,286 @@ unsafe extern "C" fn se_custom_item_look(l: *mut LuaState) -> c_int {
 
 fn valid_ceo(k: &str) -> bool {
     !k.is_empty() && k.len() <= 160 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+// ------------------------------------------------------------------------------------------
+// S8 (creatorhub 28 Nov): per-item ICON. The item card's icon is ceo_nodes.icon_path, baked into
+// campaigns/ceo_data.ccd (not a DB table the game reads at run time), so se_custom_item_look's
+// ui_display copy never touched it. Step 1, read-only: find where the node record of an equipped
+// CEO keeps its icon string, starting from the character's CEO container (ceoguard's path:
+// details = **(ch+0x260); c = *(details+0xd20); L = *(c+0x20)). Bounded pointer walk, heap only.
+// Step 2: se_ceo_node_icon_set writes the icon string of a record that also holds the key, only
+// for keys containing 190e_custom_. Unproven until the probe has run in game.
+// ------------------------------------------------------------------------------------------
+
+const ICON_WALK_DEPTH: usize = 5;
+const ICON_WALK_SPAN: usize = 0x180;
+const ICON_WALK_MAX: usize = 20000;
+/// v4.9b (Run A, 28 Nov): the 20k walk never reached the node table (the probe found the CEO data
+/// tables at L+0x48 / L+0x50, key at +0x0). The setter walks wider ONCE (time-boxed) and caches every
+/// 190e_custom_ node record it meets: key -> address of its .png field.
+const NODE_WALK_MAX: usize = 600_000;
+const NODE_WALK_DEPTH: usize = 8;
+const NODE_WALK_MS: u128 = 4000;
+
+unsafe fn ceo_container_of(ch: usize) -> Option<usize> {
+    let details = rq(rq(ch + 0x260));
+    if details == 0 || !readable(details + 0xd20, 8) { return None; }
+    let c = rq(details + 0xd20);
+    if c == 0 || !readable(c + 0x20, 8) { return None; }
+    let l = rq(c + 0x20);
+    if l == 0 || !readable(l, 0x40) { None } else { Some(l) }
+}
+
+/// Bounded breadth-first walk from `root` over heap pointers; `visit(record, path)` returns false to
+/// stop. Returns (records seen, timed out).
+unsafe fn walk_records_ex(e: &Engine, root: usize, max: usize, max_depth: usize, ms: u128,
+                          mut visit: impl FnMut(usize, usize, &str) -> bool) -> (usize, bool) {
+    let t0 = std::time::Instant::now();
+    let mut seen = std::collections::HashSet::new();
+    let mut q = std::collections::VecDeque::new();
+    q.push_back((root, 0usize, String::from("L"), 0usize));
+    seen.insert(root);
+    let mut n = 0usize;
+    while let Some((p, depth, path, parent)) = q.pop_front() {
+        n += 1;
+        if seen.len() > max { break; }
+        if n % 4096 == 0 && t0.elapsed().as_millis() > ms { return (seen.len(), true); }
+        if !visit(p, parent, &path) { break; }
+        if depth >= max_depth { continue; }
+        // one check for the whole span, then raw reads (per-slot IsBadReadPtr made wide walks slow)
+        let span = if readable(p, ICON_WALK_SPAN) { ICON_WALK_SPAN } else if readable(p, 0x40) { 0x40 } else { 0 };
+        let mut o = 0usize;
+        while o + 8 <= span {
+            let v = core::ptr::read_unaligned((p + o) as *const usize);
+            let heap = v >= 0x10000 && v & 7 == 0 && !(v >= e.module_lo && v < e.module_hi) && v < 0x7fff_ffff_0000;
+            if heap && !seen.contains(&v) && readable(v, 0x40) {
+                seen.insert(v);
+                q.push_back((v, depth + 1, if depth < 6 { format!("{path}>{o:#x}") } else { String::new() }, p));
+            }
+            o += 8;
+        }
+    }
+    (seen.len(), false)
+}
+
+/// key -> the address of the node record's .png string (cached; checked again before every write)
+static NODE_ICONS: OnceLock<std::sync::Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+/// the narrow key at +0x0 of a record, when it is a 190e_custom_ key (cheap pre-filter)
+unsafe fn custom_key_at(rec: usize) -> Option<String> {
+    let s = string_at(rec, false);
+    if s.len() >= 12 && s.len() < 120 && s.contains("190e_custom_") && valid_ceo(&s) { Some(s) } else { None }
+}
+
+const NODE_STRIDE: usize = 0x100;
+const NODE_TITLE: usize = 0x28;
+const NODE_ICON: usize = 0x48;
+const NODE_SCAN_MAX: usize = 20_000;
+
+/// a CEO node record: a valid key at +0x0 and "ceo_nodes_title_<key>" at +0x28 -> its key
+unsafe fn node_key_at(rec: usize) -> Option<String> {
+    if !readable(rec, NODE_STRIDE) { return None; }
+    let k = string_at(rec, false);
+    if k.is_empty() || k.len() > 160 || !valid_ceo(&k) { return None; }
+    let t = string_at(rec + NODE_TITLE, false);
+    if t.len() == k.len() + 16 && t.starts_with("ceo_nodes_title_") && t.ends_with(k.as_str()) { Some(k) } else { None }
+}
+
+/// from one node record, scan the node array both ways (stride 0x100) -> (custom key -> icon field, nodes seen)
+unsafe fn scan_node_array(rec: usize, out: &mut HashMap<String, usize>) -> usize {
+    let mut n = 0usize;
+    for dir in [0isize, 1] {
+        let mut r = if dir == 0 { rec } else { rec.wrapping_sub(NODE_STRIDE) };
+        let mut steps = 0usize;
+        while steps < NODE_SCAN_MAX {
+            let Some(k) = node_key_at(r) else { break };
+            n += 1;
+            if k.contains("190e_custom_") {
+                let ic = string_at(r + NODE_ICON, false);
+                if ic.is_empty() || ic.ends_with(".png") { out.entry(k).or_insert(r + NODE_ICON); }
+            }
+            r = if dir == 0 { r + NODE_STRIDE } else { r.wrapping_sub(NODE_STRIDE) };
+            steps += 1;
+        }
+    }
+    n
+}
+
+const PTR_ARRAY_MAX: usize = 0x40000;
+
+/// a record whose first 0x180 bytes hold >= 2 pointers to node records: read it as a pointer array (up to 256 KB,
+/// page by page while readable) -> (custom key -> icon field); returns the nodes seen
+unsafe fn scan_ptr_array(rec: usize, out: &mut HashMap<String, usize>) -> usize {
+    if !readable(rec, ICON_WALK_SPAN) { return 0; }
+    let mut hits = 0;
+    let mut o = 0;
+    while o + 8 <= ICON_WALK_SPAN && hits < 2 {
+        let v = core::ptr::read_unaligned((rec + o) as *const usize);
+        if v >= 0x10000 && v & 7 == 0 && node_key_at(v).is_some() { hits += 1; }
+        o += 8;
+    }
+    if hits < 2 { return 0; }
+    let mut n = 0usize;
+    let mut o = 0usize;
+    while o + 8 <= PTR_ARRAY_MAX {
+        if o % 0x1000 == 0 && !readable(rec + o, 0x1000.min(PTR_ARRAY_MAX - o)) {
+            if !readable(rec + o, 8) { break; }
+        }
+        if !readable(rec + o, 8) { break; }
+        let v = core::ptr::read_unaligned((rec + o) as *const usize);
+        if v >= 0x10000 && v & 7 == 0 {
+            if let Some(k) = node_key_at(v) {
+                n += 1;
+                if k.contains("190e_custom_") {
+                    let ic = string_at(v + NODE_ICON, false);
+                    if ic.is_empty() || ic.ends_with(".png") { out.entry(k).or_insert(v + NODE_ICON); }
+                }
+            }
+        }
+        o += 8;
+    }
+    n
+}
+
+/// the first narrow .png field of a record (its address)
+unsafe fn png_field(rec: usize) -> Option<usize> {
+    record_texts(rec).into_iter().find(|(_, w, s)| !*w && s.ends_with(".png")).map(|(o, _, _)| rec + o)
+}
+
+/// String fields (narrow, then wide) of a record: (offset, wide, text).
+unsafe fn record_texts(rec: usize) -> Vec<(usize, bool, String)> {
+    let mut v = Vec::new();
+    let mut o = 0usize;
+    while o + 16 <= ICON_WALK_SPAN {
+        if !readable(rec + o, 16) { break; }
+        for wide in [false, true] {
+            let s = string_at(rec + o, wide);
+            if s.len() >= 4 && !s.starts_with('<') && s.len() < 200 && s.chars().all(|c| (' '..='~').contains(&c)) {
+                v.push((o, wide, s));
+                break;
+            }
+        }
+        o += 8;
+    }
+    v
+}
+
+/// se_ceo_icon_probe(character, cqi, needle) -> string
+///   Read only. Lists records reachable from the character's CEO container that hold a string
+///   containing `needle` (e.g. "ancient_silver_sword"), with the walk path, the record's vtable
+///   RVA and every string field (offset:text), so the node layout (key / icon offsets) can be read.
+unsafe extern "C" fn se_ceo_icon_probe(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let cqi = (api.tointeger)(l, 2) as u32;
+    let needle = lua::to_str(l, 3);
+    let out = (|| -> Result<String, String> {
+        let e = ENGINE.get().ok_or("engine table missing")?;
+        if needle.len() < 4 { return Err("needle must be at least 4 characters".into()); }
+        let ch = crate::pool::character_from_arg(l, 1, cqi)?;
+        let root = ceo_container_of(ch).ok_or("no CEO container")?;
+        let max = { let v = (api.tointeger)(l, 4) as usize; if v == 0 { ICON_WALK_MAX } else { v.min(NODE_WALK_MAX) } };
+        let depth = { let v = (api.tointeger)(l, 5) as usize; if v == 0 { ICON_WALK_DEPTH } else { v.min(NODE_WALK_DEPTH) } };
+        let t0 = std::time::Instant::now();
+        let mut hits = Vec::new();
+        let (n, timed_out) = walk_records_ex(e, root, max, depth, NODE_WALK_MS * 2, |rec, _parent, path| {
+            let t = record_texts(rec);
+            if t.iter().any(|(_, _, s)| s.contains(needle.as_str())) {
+                let vt = rq(rec);
+                let vrva = if vt >= e.module_lo && vt < e.module_hi { format!("{:#x}", vt - e.module_lo) } else { "-".into() };
+                let f: Vec<String> = t.iter().map(|(o, w, s)| format!("{o:#x}{}:{s}", if *w { "w" } else { "" })).collect();
+                hits.push(format!("[{rec:#x} via {path} vt {vrva}] {}", f.join(" | ")));
+            }
+            hits.len() < 12
+        });
+        Ok(format!("walked {n} records (max {max}, depth {depth}) in {} ms{}; {} hits\n{}", t0.elapsed().as_millis(),
+                   if timed_out { ", TIMED OUT" } else { "" }, hits.len(), hits.join("\n")))
+    })();
+    match out {
+        Ok(m) => { log!("se_ceo_icon_probe: {m}"); lua::push_str(l, &m); }
+        Err(er) => { log!("se_ceo_icon_probe: {er}"); lua::push_str(l, &format!("error: {er}")); }
+    }
+    1
+}
+
+/// se_ceo_node_icon_set(character, cqi, ceo_key, icon_path) -> ok, msg
+///   For every record reachable from the character's CEO container that holds a string field equal
+///   to `ceo_key` AND a narrow string field ending in ".png", that field is set to icon_path.
+///   Node records are shared per CEO key, so this changes the icon of that key everywhere (one key
+///   per created item with the zz190e_custom_ pools). Keys must contain 190e_custom_.
+unsafe extern "C" fn se_ceo_node_icon_set(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let cqi = (api.tointeger)(l, 2) as u32;
+    let key = lua::to_str(l, 3);
+    let icon = lua::to_str(l, 4);
+    let out = (|| -> Result<String, String> {
+        let e = ENGINE.get().ok_or("engine table missing")?;
+        if !key.contains("190e_custom_") || !valid_ceo(&key) { return Err("key must contain 190e_custom_".into()); }
+        if icon.len() > 200 || !icon.ends_with(".png") || !icon.bytes().all(|b| b.is_ascii_alphanumeric() || b"_/.-".contains(&b)) {
+            return Err("icon must be a .png path (letters, digits, _ / . -)".into());
+        }
+        let ch = crate::pool::character_from_arg(l, 1, cqi)?;
+        let root = ceo_container_of(ch).ok_or("no CEO container")?;
+        let cache = NODE_ICONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut targets: Vec<usize> = Vec::new();
+        // cached and still valid (the field still holds a .png string)
+        let cached = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key).copied();
+        if let Some(a) = cached {
+            let cur = string_at(a, false);
+            if cur.is_empty() || cur.ends_with(".png") { targets.push(a); }
+        }
+        let mut walk_note = String::new();
+        if targets.is_empty() {
+            let t0 = std::time::Instant::now();
+            let mut found: HashMap<String, usize> = HashMap::new();
+            let mut arrays = 0usize;
+            let mut array_nodes = 0usize;
+            let mut scanned: Vec<usize> = Vec::new();
+            let mut ptr_scanned: Vec<usize> = Vec::new();
+            let mut ptr_arrays = 0usize;
+            let mut ptr_nodes = 0usize;
+            let (n, timed_out) = walk_records_ex(e, root, NODE_WALK_MAX, NODE_WALK_DEPTH, NODE_WALK_MS, |rec, parent, _| {
+                // v4.9c: a node record -> scan its whole array once (nodes are 0x100 apart)
+                if found.contains_key(&key) { return false; }
+                if custom_key_at(rec).is_some() && node_key_at(rec).is_some() {
+                    if !scanned.iter().any(|a| rec >= *a && rec < *a + NODE_STRIDE * NODE_SCAN_MAX) {
+                        scanned.push(rec);
+                        arrays += 1;
+                        array_nodes += scan_node_array(rec, &mut found);
+                    }
+                    // v4.9d: the record that pointed here may be a pointer array of nodes -> read it whole
+                    if parent != 0 && ptr_arrays < 64 && !ptr_scanned.contains(&parent) {
+                        ptr_scanned.push(parent);
+                        let m = scan_ptr_array(parent, &mut found);
+                        if m > 0 { ptr_arrays += 1; ptr_nodes += m; }
+                    }
+                }
+                true
+            });
+            let _ = png_field;
+            walk_note = format!(" (walk: {n} records, {} ms{}; {arrays} node array scan(s), {array_nodes} nodes, {ptr_arrays} pointer array(s), {ptr_nodes} nodes, {} custom cached)",
+                                t0.elapsed().as_millis(), if timed_out { ", timed out" } else { "" }, found.len());
+            log!("se_ceo_node_icon_set: node walk{walk_note}");
+            if let Some(a) = found.get(&key) { targets.push(*a); }
+            cache.lock().unwrap_or_else(|p| p.into_inner()).extend(found);
+        }
+        if targets.is_empty() { return Err(format!("no record with key '{key}' and an icon field reached{walk_note}")); }
+        let mut c = icon.as_bytes().to_vec(); c.push(0);
+        let src: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
+        (e.str_from_cstr)(src.as_mut_ptr() as P, c.as_ptr());
+        let mut done = Vec::new();
+        for t in &targets {
+            let before = string_at(*t, false);
+            (e.str_assign)(*t as P, src.as_mut_ptr() as P);
+            done.push(format!("{t:#x}: '{before}' -> '{}'", string_at(*t, false)));
+        }
+        let msg = format!("icon of '{key}': {}{walk_note}", done.join("; "));
+        log!("se_ceo_node_icon_set: {msg}");
+        Ok(msg)
+    })();
+    match out {
+        Ok(m) => { (api.pushboolean)(l, 1); lua::push_str(l, &m); }
+        Err(er) => { log!("se_ceo_node_icon_set: {er}"); (api.pushboolean)(l, 0); lua::push_str(l, &er); }
+    }
+    2
 }
