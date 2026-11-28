@@ -1,6 +1,24 @@
 # Changelog
 
-## 0.49.1 (unreleased; branch guard/siege-leave, NOT built or tested in game)
+## 0.49.1 (28 Nov 2026; = 0.49.0 + guard/siege-leave + creatorhub v4.9)
+
+Run in game through the 190E creator test builds of 27-28 Nov (hub targets 1-10). The siege_leave crash path itself
+was not reproduced in those runs.
+
+### Character creator: library, skill trees, per-item CEOs (single player)
+
+- Library kinds: `careers`, `items`, `skilltrees`, `collections` beside `characters` / `factions`
+  (`se.frontend.library_list / read / save / delete(kind, id)`), plus export/import of one entry or a whole kind to
+  `%APPDATA%\The Creative Assembly\ThreeKingdoms\190E_exports\` (fixed folder; no file picker).
+- Custom skill trees: `SLOTS` 64 -> 100 (needs data with `190e_custom_skillset_1..100`). New
+  `se_custom_skill_tree_usage()` -> used, total.
+- `se_item_raw` and mode-paired equipment variants (the variant mode is a pointer at +0x60), so a custom weapon gets the
+  same hero/general variant rows as its look item.
+- `se_ceo_icon_probe(char, cqi, needle, max, depth)`: read-only, bounded walk from a character's CEO container.
+- `se_ceo_node_icon_set(char, cqi, key, icon)` / `se.modify.ceo_node_icon`: sets the card icon of a CEO node. Only keys
+  containing `190e_custom_`. Found through the node's parent pointer array, cached per session; re-checked before
+  each write (the field must be empty or a `.png`).
+- `se_loc_set` text limit 120 -> 600 characters.
 
 ### Engine guards
 
