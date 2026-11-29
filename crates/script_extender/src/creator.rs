@@ -87,6 +87,7 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_skill_tree_set", se_skill_tree_set);
     lua::set_global_fn(l, "se_ceo_icon_probe", se_ceo_icon_probe);
     lua::set_global_fn(l, "se_ceo_node_icon_set", se_ceo_node_icon_set);
+    lua::set_global_fn(l, "se_ceo_node_probe", se_ceo_node_probe);
 }
 
 #[link(name = "kernel32")]
@@ -1558,7 +1559,74 @@ unsafe extern "C" fn se_ceo_icon_probe(l: *mut LuaState) -> c_int {
     1
 }
 
-/// se_ceo_node_icon_set(character, cqi, ceo_key, icon_path) -> ok, msg
+/// creatorbugs2 (29 Nov): the node RECORD of `key` near a CEO's active node object: the node object itself, the
+/// records it points at (0x200 span), and one level further (0x100 span); then the same from the CEO record
+/// (instance+0x20). A hit must pass node_key_at (key +0x0, "ceo_nodes_title_<key>" +0x28) and hold an empty or
+/// .png icon string at +0x48. Bounded: at most ~64 + 64*32 records read.
+unsafe fn node_record_near(roots: &[usize], key: &str) -> Option<usize> {
+    let ok = |r: usize| -> bool {
+        node_key_at(r).as_deref() == Some(key) && {
+            let ic = string_at(r + NODE_ICON, false);
+            ic.is_empty() || ic.ends_with(".png")
+        }
+    };
+    let ptrs = |p: usize, span: usize| -> Vec<usize> {
+        let mut v = Vec::new();
+        if !readable(p, span) { return v; }
+        let mut o = 0;
+        while o + 8 <= span {
+            let q = core::ptr::read_unaligned((p + o) as *const usize);
+            if q >= 0x10000 && q & 7 == 0 && q < 0x7fff_ffff_0000 && readable(q, 0x40) { v.push(q); }
+            o += 8;
+        }
+        v
+    };
+    for &root in roots {
+        if root == 0 { continue; }
+        if ok(root) { return Some(root); }
+        let l1 = ptrs(root, 0x200);
+        for &a in &l1 { if ok(a) { return Some(a); } }
+        for &a in l1.iter().take(64) {
+            for b in ptrs(a, 0x100) { if ok(b) { return Some(b); } }
+        }
+    }
+    None
+}
+
+/// se_ceo_node_probe(q_ceo, key) -> report : read only. The CEO's node object and the records near it that hold
+/// strings (offset:text), so the node record path can be confirmed live.
+unsafe extern "C" fn se_ceo_node_probe(l: *mut LuaState) -> c_int {
+    let key = lua::to_str(l, 2);
+    let out = (|| -> Result<String, String> {
+        let (inst, node) = crate::bundles::ceo_node_of(l, 1, &key)?;
+        let rec = rq(inst + 0x20);
+        let hit = node_record_near(&[node, rec], &key);
+        let mut s = format!("ceo '{key}' instance {inst:#x} record {rec:#x} node {node:#x}; node record: {}\n",
+                            hit.map(|h| format!("{h:#x} icon '{}'", string_at(h + NODE_ICON, false))).unwrap_or_else(|| "NOT FOUND".into()));
+        for (tag, root) in [("node", node), ("record", rec)] {
+            let mut o = 0usize;
+            while o + 8 <= 0x200 && readable(root + o, 8) {
+                let q = rq(root + o);
+                if q > 0x10000 && readable(q, 0x40) {
+                    let t = record_texts(q);
+                    if !t.is_empty() {
+                        let f: Vec<String> = t.iter().take(6).map(|(oo, w, x)| format!("{oo:#x}{}:{x}", if *w { "w" } else { "" })).collect();
+                        s.push_str(&format!("  {tag}+{o:#x} -> {q:#x}: {}\n", f.join(" | ")));
+                    }
+                }
+                o += 8;
+            }
+        }
+        Ok(s)
+    })();
+    let m = match out { Ok(m) => m, Err(e) => format!("error: {e}") };
+    log!("se_ceo_node_probe: {m}");
+    lua::push_str(l, &m);
+    1
+}
+
+/// se_ceo_node_icon_set(character, cqi, ceo_key, icon_path [, q_ceo]) -> ok, msg
+///   creatorbugs2: with the CEO script object (arg 5) the node record is found from the CEO itself first.
 ///   For every record reachable from the character's CEO container that holds a string field equal
 ///   to `ceo_key` AND a narrow string field ending in ".png", that field is set to icon_path.
 ///   Node records are shared per CEO key, so this changes the icon of that key everywhere (one key
@@ -1585,6 +1653,20 @@ unsafe extern "C" fn se_ceo_node_icon_set(l: *mut LuaState) -> c_int {
             if cur.is_empty() || cur.ends_with(".png") { targets.push(a); }
         }
         let mut walk_note = String::new();
+        // creatorbugs2: straight from the CEO object when one is given (no walk)
+        if targets.is_empty() && (api.type_)(l, 5) == 7 {
+            match crate::bundles::ceo_node_of(l, 5, &key) {
+                Ok((inst, node)) => match node_record_near(&[node, rq(inst + 0x20)], &key) {
+                    Some(r) => {
+                        targets.push(r + NODE_ICON);
+                        cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), r + NODE_ICON);
+                        walk_note = " (from the CEO's node)".into();
+                    }
+                    None => walk_note = " (CEO node: record not near; walking)".into(),
+                },
+                Err(er) => walk_note = format!(" (CEO object: {er}; walking)"),
+            }
+        }
         if targets.is_empty() {
             let t0 = std::time::Instant::now();
             let mut found: HashMap<String, usize> = HashMap::new();

@@ -1590,7 +1590,17 @@ function se.modify.ceo_node_icon(cqi, ceo_key, icon)
 	if creator_mp() then return false, "ceo_node_icon: single player only" end
 	local q, e = se.character(cqi)
 	if not q then return false, e end
-	return se_ceo_node_icon_set(q, num(cqi), tostring(ceo_key or ""), tostring(icon or ""))
+	-- creatorbugs2 (29 Nov): pass the CEO object (character or faction holdings) so the native starts from its node
+	local ceo = nil
+	pcall(function()
+		for _, holder in ipairs({ q:ceo_management(), q:faction():ceo_management() }) do
+			local l = holder:all_ceos()
+			for i = 0, l:num_items() - 1 do
+				if l:item_at(i):ceo_data_key() == ceo_key then ceo = l:item_at(i); return end
+			end
+		end
+	end)
+	return se_ceo_node_icon_set(q, num(cqi), tostring(ceo_key or ""), tostring(icon or ""), ceo)
 end
 
 -- Character art (S3). The art set is CHARACTER+0x548, resolved through the model's art map from a

@@ -440,6 +440,20 @@ unsafe fn ceo_instance(l: *mut LuaState, idx: c_int, key: &str, probe: &mut Stri
     Ok(inst)
 }
 
+/// creatorbugs2 (29 Nov): the CEO instance behind the QUERY_CEO object at `idx` (its key must read back as `key`)
+/// and its ACTIVE NODE object (instance->vfunc[1], the same call the EffectList getter makes). The icon setter
+/// starts from that node instead of a capped heap walk (live 29 Nov: the walk never reached pool mount nodes).
+pub unsafe fn ceo_node_of(l: *mut LuaState, idx: c_int, key: &str) -> Result<(usize, usize), String> {
+    let mut probe = String::new();
+    let inst = ceo_instance(l, idx, key, &mut probe)?;
+    let vt = rq(inst);
+    if vt == 0 || !readable(vt, 0x18) || rq(vt + 8) == 0 { return Err("CEO instance has no node accessor".into()); }
+    let g: CeoFxListOf = core::mem::transmute(rq(vt + 8));
+    let node = g(inst as *mut c_void) as usize;
+    if node == 0 || !readable(node, 0x40) { return Err("the CEO has no readable active node".into()); }
+    Ok((inst, node))
+}
+
 unsafe fn ceo_list(inst: usize) -> Result<usize, String> {
     let f = CEOFX_LIST_OF.get().ok_or("ceo_effect_list_of missing")?;
     let vt = rq(inst);
