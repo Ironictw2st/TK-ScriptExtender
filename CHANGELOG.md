@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.49.2 (29 Nov 2026; = 0.49.1 + creator node-icon fix)
+
+Tested in game on 29 Nov (190E creator test builds with the test DLL 4fe26f76, the same code).
+
+### Character creator (single player)
+
+- Custom item icons: `se_ceo_node_icon_set` / `se.modify.ceo_node_icon` now find the CEO node record from the CEO object's own
+  active node (instance->vfunc[1], as ceo_effects does; key at +0, `ceo_nodes_title_<key>` at +0x28, icon at +0x48) instead of a
+  heap walk. On live saves 0.49.1's walk hit its 600 000-record cap before the pool mount/armour nodes, so those custom items kept
+  the placeholder icon; now 7 of 7 pool icons set. The bounded walk stays as a fallback. The 0.6 to 0.7 s walk on first use is gone.
+- New read-only `se_ceo_node_probe(q_ceo, key)` to check the node layout.
+
 ## 0.49.1 (28 Nov 2026; = 0.49.0 + guard/siege-leave + creatorhub v4.9)
 
 Run in game through the 190E creator test builds of 27-28 Nov (hub targets 1-10). The siege_leave crash path itself
