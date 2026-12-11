@@ -231,12 +231,75 @@ unsafe fn install_diag(b: usize) -> Result<(), String> {
     write_code_for("victory_points_diag", "victory_points_diag", site, &patch)
 }
 
+
+// --------------------------------------------------------------------------------------------
+// Bar: the HUD's VictoryCapturePointContext getter (exe+0x30c4490) asks exe+0x1ffa870 for the capture-location list
+// and returns the first entry with +0x59 set. The HUD resolves it once, at battle load, before the first battle tick,
+// so the flag is set here: wrap that one call and mark the town point while an H1-forced battle is pending.
+// --------------------------------------------------------------------------------------------
+
+const BAR_ANCHOR_RVA: usize = 0x30c44a0;
+const BAR_ANCHOR: [u8; 24] = [0x48, 0x83, 0xc1, 0x08, 0xe8, 0xe7, 0x20, 0xf3, 0xfe, 0x48, 0x8b, 0xc8, 0xe8, 0xbf, 0x63, 0xf3, 0xfe, 0x48, 0x8b, 0x48, 0x08, 0x8b, 0x40, 0x04];
+const BAR_SITE_RVA: usize = 0x30c44ac;
+const BAR_LIST_RVA: usize = 0x1ffa870;
+static ORIG_LIST: AtomicUsize = AtomicUsize::new(0);
+static BAR_LAST: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn list_wrap(x: P) -> usize {
+    let orig: unsafe extern "C" fn(P) -> usize = core::mem::transmute(ORIG_LIST.load(Ordering::Relaxed));
+    let list = orig(x);
+    if list != 0 && PENDING.load(Ordering::Relaxed) { mark_in_list(list); }
+    list
+}
+
+unsafe fn mark_in_list(list: usize) {
+    let Some(cnt) = rd(list + 4) else { return };
+    let Some(arr) = rq(list + 8) else { return };
+    let mut town = None;
+    for i in 0..(cnt as usize).min(256) {
+        let Some(e) = rq(arr + i * 8) else { return };
+        let flag = crate::engineguard::bytes_at::<1>(e + VICTORY_FLAG).map(|v| v[0]).unwrap_or(0);
+        if flag != 0 { return; } // a victory point already exists (walled map): leave it
+        if town.is_none() && rq(e + 0xa8).and_then(|r| rec_key(r)).as_deref() == Some("capture_point") { town = Some(e); }
+    }
+    if let Some(e) = town {
+        if BAR_LAST.swap(e, Ordering::Relaxed) != e { mark_victory_point(e); }
+    }
+}
+
+unsafe fn install_bar(b: usize) -> Result<(), String> {
+    use crate::engineguard::{alloc_near, bytes_at, make_executable, write_code_for};
+    match bytes_at::<24>(b + BAR_ANCHOR_RVA) {
+        Some(x) if x == BAR_ANCHOR => {}
+        Some(x) => return Err(format!("anchor bytes at exe+{BAR_ANCHOR_RVA:#x} differ ({:02x?})", &x[..])),
+        None => return Err(format!("exe+{BAR_ANCHOR_RVA:#x} not readable")),
+    }
+    let site = b + BAR_SITE_RVA;
+    ORIG_LIST.store(b + BAR_LIST_RVA, Ordering::Relaxed);
+    let page = alloc_near(site).ok_or("no free page within rel32 reach")?;
+    let mut code = vec![0x48, 0xb8];
+    code.extend_from_slice(&(list_wrap as *const () as u64).to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]);
+    core::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+    make_executable(page, code.len());
+    let rel = page as i64 - (site as i64 + 5);
+    if rel < i32::MIN as i64 || rel > i32::MAX as i64 { return Err("stub out of rel32 reach".into()); }
+    let mut patch = [0xe8u8, 0, 0, 0, 0];
+    patch[1..].copy_from_slice(&(rel as i32).to_le_bytes());
+    write_code_for("victory_points_bar", KEY, site, &patch)
+}
+
 pub fn install(t: &crate::addrs::Table) {
     BASE.store(t.base(), Ordering::Relaxed);
     if diag_enabled() || cfg_enabled() {
         // SAFETY: anchor verified first; written with the other threads frozen.
         let d = match unsafe { install_diag(t.base()) } { Ok(()) => "installed".to_string(), Err(e) => format!("inert: {e}") };
         log!("victory points tick hook: {d}");
+    }
+    if cfg_enabled() && bar_enabled() {
+        // SAFETY: anchor verified first; one call site, written with the other threads frozen.
+        let d = match unsafe { install_bar(t.base()) } { Ok(()) => "installed".to_string(), Err(e) => format!("inert: {e}") };
+        log!("victory points bar hook: {d}");
     }
     let state = if !cfg_enabled() {
         format!("off ({KEY} is not 1)")
@@ -431,6 +494,14 @@ mod tests {
             t.step(h, 100);
             assert_eq!(t.tickets_left(), 300, "{h:?} must reset");
         }
+    }
+    #[test]
+    fn bar_anchor_covers_site() {
+        assert!(BAR_SITE_RVA >= BAR_ANCHOR_RVA && BAR_SITE_RVA + 5 <= BAR_ANCHOR_RVA + BAR_ANCHOR.len());
+        let off = BAR_SITE_RVA - BAR_ANCHOR_RVA;
+        assert_eq!(BAR_ANCHOR[off], 0xe8);
+        let rel = i32::from_le_bytes(BAR_ANCHOR[off + 1..off + 5].try_into().unwrap()) as i64;
+        assert_eq!((BAR_SITE_RVA as i64 + 5 + rel) as usize, BAR_LIST_RVA);
     }
     #[test]
     fn short_key_parses_inline() {
