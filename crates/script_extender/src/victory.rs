@@ -333,7 +333,7 @@ const HOLD_MS: u32 = 300_000;
 
 struct Live {
     b: usize, active: bool, loc: usize, attacker: i32, defender: i32, orig_tw: i32,
-    start_tickets: u32, last_ms: u32, last_holder: i32, timer: HoldTimer, won: bool,
+    start_tickets: u32, last_ms: u32, contested: bool, last_holder: i32, timer: HoldTimer, won: bool,
 }
 static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
 
@@ -375,6 +375,16 @@ unsafe fn mark_victory_point(loc: usize) {
     log!("victory: town point {loc:#x} marked as the victory point (+0x59 {was} -> 1)");
 }
 
+
+/// The engine's own IsContested (CcoBattleCapturePoint.IsContested calls location vtable +0x78).
+unsafe fn is_contested(loc: usize) -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    let Some(f) = rq(loc).and_then(|vt| rq(vt + 0x78)) else { return false };
+    if f < base || f >= base + 0x0500_0000 { return false; }
+    let f: unsafe extern "C" fn(usize) -> u8 = core::mem::transmute(f);
+    f(loc) != 0
+}
+
 unsafe fn town_point(b: usize) -> Option<usize> {
     let cnt = (rq(b + 0x1b10)? >> 32) as usize;
     let arr = rq(b + 0x1b18)?;
@@ -407,7 +417,7 @@ unsafe fn vp_tick(alliance: usize) {
         if active && bar_enabled() { if let Some(l) = loc { mark_victory_point(l); } }
         log!("victory: battle {b:#x} active={active} (unwalled setup={pending}, town point={:?}, defender={defender}, tickets={start})", loc.map(|l| l as *const u8));
         *g = Some(Live { b, active, loc: loc.unwrap_or(0), attacker, defender, orig_tw, start_tickets: start,
-            last_ms: clock_ms(b).unwrap_or(0), last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });
+            last_ms: clock_ms(b).unwrap_or(0), contested: false, last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });
     }
     let Some(l) = g.as_mut() else { return };
     if !l.active || l.won || rd(b + 0x28) != Some(7) { return; }
@@ -418,7 +428,12 @@ unsafe fn vp_tick(alliance: usize) {
     l.last_ms = now;
     let tick = now;
     let Some(h) = rd(l.loc + 0x60).map(|v| v as i32) else { return };
-    let holder = if h == l.attacker { Holder::Attacker } else if h == l.defender { Holder::Defender } else { Holder::Nobody };
+    let holder = if is_contested(l.loc) { Holder::Contested }
+        else if h == l.attacker { Holder::Attacker } else if h == l.defender { Holder::Defender } else { Holder::Nobody };
+    if (holder == Holder::Contested) != l.contested {
+        l.contested = holder == Holder::Contested;
+        log!("victory: town point {} (battle ms {now})", if l.contested { "contested: countdown paused" } else { "no longer contested" });
+    }
     if h != l.last_holder { log!("victory: town point holder {} -> {h} (battle ms {tick})", l.last_holder); l.last_holder = h; }
     let verdict = l.timer.step(holder, dt);
     let Some(def) = rq(b + 0x150).and_then(|arr| rq(arr + l.defender as usize * 8)) else { return };
@@ -457,10 +472,11 @@ impl HoldTimer {
     pub const fn new(need_ms: u32) -> Self { Self { need_ms, held_ms: 0 } }
     /// One battle step of `dt_ms`. Only an uncontested attacker hold counts; anything else resets.
     pub fn step(&mut self, holder: Holder, dt_ms: u32) -> Verdict {
-        if holder == Holder::Attacker {
-            self.held_ms = self.held_ms.saturating_add(dt_ms).min(self.need_ms);
-        } else {
-            self.held_ms = 0;
+        match holder {
+            Holder::Attacker => self.held_ms = self.held_ms.saturating_add(dt_ms).min(self.need_ms),
+            // both sides on the point: the clock pauses (a defender touching the point must not restart it)
+            Holder::Contested => {}
+            Holder::Nobody | Holder::Defender => self.held_ms = 0,
         }
         if self.held_ms >= self.need_ms { Verdict::AttackerWins } else { Verdict::Running }
     }
@@ -486,8 +502,17 @@ mod tests {
         assert_eq!(t.tickets_left(), 0);
     }
     #[test]
-    fn loss_or_contest_resets() {
-        for h in [Holder::Nobody, Holder::Defender, Holder::Contested] {
+    fn contest_pauses() {
+        let mut t = HoldTimer::new(300_000);
+        for _ in 0..1000 { t.step(Holder::Attacker, 100); }
+        for _ in 0..500 { t.step(Holder::Contested, 100); }
+        assert_eq!(t.tickets_left(), 200, "contest must pause, not reset");
+        for _ in 0..1000 { t.step(Holder::Attacker, 100); }
+        assert_eq!(t.tickets_left(), 100);
+    }
+    #[test]
+    fn loss_resets() {
+        for h in [Holder::Nobody, Holder::Defender] {
             let mut t = HoldTimer::new(300_000);
             for _ in 0..1000 { t.step(Holder::Attacker, 100); }
             assert_eq!(t.tickets_left(), 200);
