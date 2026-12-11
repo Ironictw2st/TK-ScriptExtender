@@ -440,16 +440,9 @@ unsafe fn vp_tick(alliance: usize) {
     // countdown = defender ticket bar (engine HUD), 0 = the engine's own ticket defeat
     wd(def + 0xb4, if verdict == Verdict::AttackerWins { 0 } else { scaled_tickets(l.start_tickets, &l.timer) });
     // H3: the holder wins at timeout; nobody holding = the vanilla winner
-    // (only near the limit: the HUD's DefendingAllianceContext follows this index, so writing it early would hide the bar)
-    if let Some(t) = rq(b + 0x10) {
-        let limit_ms = rd(t + 0xdc).map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).map(|v| (v * 1000.0) as u32);
-        if let Some(lim) = limit_ms {
-            if now + 3000 >= lim {
-                let tw = match timeout_winner(holder) { Some(Holder::Attacker) => l.attacker, Some(Holder::Defender) => l.defender, _ => l.orig_tw };
-                wd(t + 0xe0, tw as u32);
-            }
-        }
-    }
+    // H3 (holder wins at the time limit) is OFF: writing the engine's timeout-winner index (timer +0xe0) in the last
+    // 3 s produced a DRAW, not an attacker win, in the 11 Dec stress test. The time limit keeps the vanilla result
+    // until the end-of-battle result path is understood.
     if verdict == Verdict::AttackerWins { l.won = true; log!("victory: attacker held the town point {} s: defender tickets -> 0 (battle ms {now})", HOLD_MS / 1000); }
 }
 
