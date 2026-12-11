@@ -287,6 +287,9 @@ const VTABLES: &[(&str, usize, usize)] = &[
     ("recruit_item_vtable", 0x349c220, 0x18fd920),
     // PERSISTENT_RETINUE_SLOT (0x88 bytes, built by FUN_1418dc8b0 / FUN_1418dca80)
     ("persistent_slot_vtable", 0x349c300, 0x18fd7c0),
+    // sibling slot class (built by FUN_1418db920 / dbc40 / dbe10); captain (mercenary) slots use it.
+    // Same vf[0x40]/[0x48]/[0x50] as above (t18, 11 Dec).
+    ("persistent_slot_vtable_b", 0x349c390, 0x18fde10),
     // campaign UNIT (read live from a QUERY_UNIT script object: *(obj+0x18))
     ("unit_vtable", 0x346e000, 0x148f400),
     // DilemmaChoiceMadeEvent (built on the stack by FUN_14144c680; slot 2 returns its name)

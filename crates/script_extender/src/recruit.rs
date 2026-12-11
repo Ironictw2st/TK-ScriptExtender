@@ -39,6 +39,7 @@ struct Engine {
     iface_vtable: usize,
     item_vtable: usize,
     slot_vtable: usize,
+    slot_vtable_b: usize,
     slot_set_record: usize,
 }
 
@@ -58,6 +59,7 @@ pub fn init(t: &Table) {
             iface_vtable: t.get("recruit_iface_vtable"),
             item_vtable: t.get("recruit_item_vtable"),
             slot_vtable: t.get("persistent_slot_vtable"),
+            slot_vtable_b: t.get("persistent_slot_vtable_b"),
             slot_set_record: t.get("slot_set_record"),
         }
     };
@@ -358,7 +360,12 @@ unsafe extern "C" fn se_slot_set_unit(l: *mut LuaState) -> c_int {
         let e = ENGINE.get().ok_or("engine table missing")?;
         if key.is_empty() { return Err("unit_key must not be empty".into()); }
         if e.slot_vtable == 0 || e.slot_set_record == 0 { return Err("slot anchors missing (exe build?)".into()); }
-        let slot = object_from_arg(l, 1, e.slot_vtable)?;
+        // two slot classes share the set-record method: character retinues (vtable a) and captain retinues (b)
+        let slot = match object_from_arg(l, 1, e.slot_vtable) {
+            Ok(s) => s,
+            Err(_) if e.slot_vtable_b != 0 => object_from_arg(l, 1, e.slot_vtable_b)?,
+            Err(er) => return Err(er),
+        };
         if !readable(slot, 0x88) { return Err("slot not readable".into()); }
         if vf(slot, 8) != e.slot_set_record { return Err(format!("slot vf[0x40] is {:#x}, expected {:#x}", vf(slot, 8), e.slot_set_record)); }
         let old = rq(slot + 0x58);
