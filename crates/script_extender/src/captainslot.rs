@@ -39,6 +39,9 @@ const RVA_CAN_ADD: usize = 0x141d8c0;
 const RVA_CAN_ADD_UNIT: usize = 0x141d730;
 const RVA_HAS_FREE_UNIT: usize = 0x14349e0;
 const RVA_ADD_CHAR: usize = 0x140d660;
+/// shared "add a character as a new retinue" core: called by A1 (UI appoint), the create fill and the
+/// script/model command path (0x141933ad0 / 0x141933cc0); rcx = force, then its own can_add check
+const RVA_ADD_CORE: usize = 0x140b610;
 const RVA_ADD_CHAR_IMM: usize = 0x140d688; // the 03 of `83 f8 03` at 0x140d686
 const RVA_B1: usize = 0x3122e88;
 const RVA_U3: usize = 0x14227e8;
@@ -47,7 +50,7 @@ const RVA_HOLDER_VT: usize = 0x34601c8;
 /// MILITARY_FORCE vtable (siege.rs FORCE_VT_RVA)
 const RVA_FORCE_VT: usize = 0x3460298;
 
-const SIGS: [(&str, usize, [u8; 24]); 9] = [
+const SIGS: [(&str, usize, [u8; 24]); 10] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -57,6 +60,7 @@ const SIGS: [(&str, usize, [u8; 24]); 9] = [
     ("add_char_cmp", RVA_ADD_CHAR_IMM - 2, hex24("83f8030f8354010000498d8ea000000048895c2478e8a0b1")),
     ("ui_appoint_cmp", RVA_B1, hex24("837924030f8353010000488b80d80000004885c07405488b")),
     ("unit_loop_cap", RVA_U3, hex24("b90e000000ba150000000f45ca3bc10f83a10200008b45ab")),
+    ("add_char_core", RVA_ADD_CORE, hex24("48895c240848896c24184889742420574881ec8000000048")),
 ];
 
 const fn hex24(s: &str) -> [u8; 24] {
@@ -97,6 +101,7 @@ static ORIG_CAN_ADD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CAN_ADD_UNIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HAS_FREE_UNIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ADD_CHAR: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ADD_CORE: AtomicUsize = AtomicUsize::new(0);
 static DETOURS: OnceLock<Vec<(&'static str, usize, RawDetour)>> = OnceLock::new();
 
 extern "system" {
@@ -271,6 +276,21 @@ unsafe extern "system" fn add_char_detour(force: usize, a: usize, b: usize, ch: 
     orig(force, a, b, ch)
 }
 
+type FnCore = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
+
+/// Every character-led retinue add ends here (UI appoint, script add_existing_character_as_retinue,
+/// create fill). On a gated force the 4th group may never be a 4th general: refuse when 3 groups
+/// are already character-led. Captain (mercenary) retinues reach can_add by other routes.
+unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    if gated(force) && group_count(force) >= 3 && character_groups(force) >= 3 {
+        C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let orig: FnCore = core::mem::transmute(ORIG_ADD_CORE.load(Ordering::Relaxed));
+    orig(force, a, b, c, d, e)
+}
+
 // --------------------------------------------------------------------------------------------
 // mid-function stubs (B1, U3): helpers called from hand-assembled code
 // --------------------------------------------------------------------------------------------
@@ -360,13 +380,14 @@ unsafe fn sig_ok(b: usize) -> Result<(), String> {
 
 unsafe fn install_inner(b: usize) -> Result<(), String> {
     sig_ok(b)?;
-    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 6] = [
+    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 7] = [
         ("captain_max_units", RVA_MAX_UNITS, max_units_detour as *const () as usize, &ORIG_MAX_UNITS),
         ("captain_has_free_slot", RVA_HAS_FREE_SLOT, has_free_slot_detour as *const () as usize, &ORIG_HAS_FREE_SLOT),
         ("captain_can_add", RVA_CAN_ADD, can_add_detour as *const () as usize, &ORIG_CAN_ADD),
         ("captain_can_add_unit", RVA_CAN_ADD_UNIT, can_add_unit_detour as *const () as usize, &ORIG_CAN_ADD_UNIT),
         ("captain_has_free_unit", RVA_HAS_FREE_UNIT, has_free_unit_detour as *const () as usize, &ORIG_HAS_FREE_UNIT),
         ("captain_add_char", RVA_ADD_CHAR, add_char_detour as *const () as usize, &ORIG_ADD_CHAR),
+        ("captain_add_core", RVA_ADD_CORE, add_core_detour as *const () as usize, &ORIG_ADD_CORE),
     ];
     let mut made = Vec::new();
     for (name, rva, det, orig) in specs {
@@ -433,7 +454,7 @@ pub fn install(t: &Table) {
         Ok(()) => {
             INSTALLED.store(true, Ordering::SeqCst);
             let _ = STATE.set("installed".into());
-            log!("captain retinue installed: 6 detours + 3 code patches (inert until the gate is set)");
+            log!("captain retinue installed: 7 detours + 3 code patches (inert until the gate is set)");
         }
         Err(e) => {
             let _ = STATE.set(format!("not installed: {e}"));
@@ -562,6 +583,8 @@ mod tests {
         assert_eq!(SIGS[0].2[0..4], [0x48, 0x83, 0xec, 0x28]);
         assert_eq!(SIGS[6].2[0..3], [0x83, 0xf8, 0x03]);
         assert_eq!(RVA_ADD_CHAR_IMM - 2, 0x140d686);
+        assert_eq!(SIGS[9].1, RVA_ADD_CORE);
+        assert_eq!(SIGS[9].2[0..5], [0x48, 0x89, 0x5c, 0x24, 0x08]);
     }
 
     #[test]
