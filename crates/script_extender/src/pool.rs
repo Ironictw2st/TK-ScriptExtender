@@ -68,6 +68,7 @@ pub unsafe fn register(l: *mut LuaState) {
     crate::library::register(l);
     crate::customtrees::register(l);
     crate::bundles::register(l);
+    crate::reinforce::register(l);
     crate::autoresolve::register(l);
     crate::income::register(l);
     crate::profiler::register(l);
