@@ -8,7 +8,7 @@
 //! FUN_141853410) is redirected to `walled_for_vp`, which returns the original answer, or true
 //! when the cfg switch is on. The battle type is decided elsewhere and stays unfortified.
 //!
-//! cfg `victory_points` (default 0 = not installed; 1 = installed). Changes the battle
+//! cfg `victory_points` (default 1 = installed; 0 = not installed, vanilla). Changes the battle
 //! simulation, so the key is in build::sync_tag.
 
 use crate::log;
@@ -34,10 +34,10 @@ static FORCED: AtomicU64 = AtomicU64::new(0);
 static PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static STATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// cfg read once: installed this session? (default off)
+/// cfg read once: installed this session? (default on; "0" = off)
 pub fn cfg_enabled() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| crate::build::config_value(KEY).as_deref() == Some("1"))
+    *C.get_or_init(|| crate::build::config_value(KEY).as_deref() != Some("0"))
 }
 
 unsafe extern "C" fn walled_for_vp(settlement: P) -> u8 {
@@ -302,7 +302,7 @@ pub fn install(t: &crate::addrs::Table) {
         log!("victory points bar hook: {d}");
     }
     let state = if !cfg_enabled() {
-        format!("off ({KEY} is not 1)")
+        format!("off ({KEY} =0)")
     } else {
         // SAFETY: anchor verified first; written with the other threads frozen.
         match unsafe { install_h1(t.base()) } {
