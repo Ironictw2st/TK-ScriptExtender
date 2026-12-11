@@ -1,0 +1,577 @@
+//! Fourth retinue for gated factions: 3 generals + 1 captain group, 28 units (cfg `captain_retinue`,
+//! default 1; inert until Lua sets the gate). 190E: Yuan Shao's career replaces his reinforcement
+//! range with this (every army of any faction where he is leader or prime minister).
+//! Idea from Alex Zhao's "More Generals and Units per Army" (Workshop 3830173981); this is our own
+//! re-implementation, none of his code. RE: 190Expanded Beta\Output\Batch1211\YuanShaoRetinue\RE_NOTES.md.
+//!
+//! The engine caps a force at 3 retinue groups (general-led and captain-led alike: the count is the
+//! force's retinue container size, force+0x5e8 -> +0x24) and at 21 units (14 for forces whose
+//! +0x938 flag is clear). For a force whose owning faction id is in the gate set the caps become
+//! 4 groups / 28 units, and the character-add path refuses a 4th character-led group, so the extra
+//! group can only be a captain group. Every other force keeps the vanilla caps.
+//!
+//! Sites (exe 1.7.2.0 RVAs; all bytes checked before anything is written; one mismatch = nothing):
+//! - max_units          0x1462f80  detour (21 -> 28 when gated)
+//! - A6 has_free_slot   0x14241d0  replaced (count < cap)
+//! - A5 can_add         0x141d8c0  replaced (count < cap, units + n <= ucap)
+//! - U1 can_add_unit    0x141d730  replaced (kind flag as vanilla, units < ucap)
+//! - U2 has_free_unit   0x14349e0  replaced (units < ucap)
+//! - A1 add_char_ret    0x140d660  entry detour (count < cap, character-led < 3) + imm 3 -> 4 at 0x140d688
+//! - B1 UI drag/appoint 0x3122e88  mid-function stub (`cmp [rcx+0x24],3 ; jae`)
+//! - U3 unit loop       0x14227e8  mid-function stub (14/21 choice + `cmp eax,ecx ; jae`)
+//! create_force's group fill (0x1432f40) is untouched: scripted spawns stay at 3 groups.
+//!
+//! MP: changes the simulation; the key is in build::sync_tag. The gate is refused in MP by se_api.
+
+use crate::addrs::Table;
+use crate::log;
+use crate::lua::{self, LuaState};
+use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use retour::RawDetour;
+use std::sync::OnceLock;
+
+pub const KEY: &str = "captain_retinue";
+
+const RVA_MAX_UNITS: usize = 0x1462f80;
+const RVA_HAS_FREE_SLOT: usize = 0x14241d0;
+const RVA_CAN_ADD: usize = 0x141d8c0;
+const RVA_CAN_ADD_UNIT: usize = 0x141d730;
+const RVA_HAS_FREE_UNIT: usize = 0x14349e0;
+const RVA_ADD_CHAR: usize = 0x140d660;
+const RVA_ADD_CHAR_IMM: usize = 0x140d688; // the 03 of `83 f8 03` at 0x140d686
+const RVA_B1: usize = 0x3122e88;
+const RVA_U3: usize = 0x14227e8;
+/// vtable of the retinue holder embedded at force+0x780 (its vf48 = container count, +0x788 = force)
+const RVA_HOLDER_VT: usize = 0x34601c8;
+/// MILITARY_FORCE vtable (siege.rs FORCE_VT_RVA)
+const RVA_FORCE_VT: usize = 0x3460298;
+
+const SIGS: [(&str, usize, [u8; 24]); 9] = [
+    ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
+    ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
+    ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
+    ("can_add_unit", RVA_CAN_ADD_UNIT, hex24("48895c2408574883ec20488bf9488bda488b49084881c138")),
+    ("has_free_unit", RVA_HAS_FREE_UNIT, hex24("48895c2408574883ec20488bd9488b49084881c138090000")),
+    ("add_char_retinue", RVA_ADD_CHAR, hex24("48896c2418565741564883ec504c8bf1498be94881c18007")),
+    ("add_char_cmp", RVA_ADD_CHAR_IMM - 2, hex24("83f8030f8354010000498d8ea000000048895c2478e8a0b1")),
+    ("ui_appoint_cmp", RVA_B1, hex24("837924030f8353010000488b80d80000004885c07405488b")),
+    ("unit_loop_cap", RVA_U3, hex24("b90e000000ba150000000f45ca3bc10f83a10200008b45ab")),
+];
+
+const fn hex24(s: &str) -> [u8; 24] {
+    let b = s.as_bytes();
+    let mut out = [0u8; 24];
+    let mut i = 0;
+    while i < 24 {
+        out[i] = (nib(b[2 * i]) << 4) | nib(b[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+const fn nib(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => panic!("bad hex"),
+    }
+}
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static STATE: OnceLock<String> = OnceLock::new();
+
+/// Gate: owning-faction ids (faction object +8) whose forces get 4 groups / 28 units.
+const GATE_MAX: usize = 16;
+static GATE: [AtomicU32; GATE_MAX] = [const { AtomicU32::new(0) }; GATE_MAX];
+static GATE_N: AtomicUsize = AtomicUsize::new(0);
+
+// counters: calls, and calls where the gate changed the vanilla answer
+static C_CALLS: AtomicU64 = AtomicU64::new(0);
+static C_WIDENED: AtomicU64 = AtomicU64::new(0);
+static C_CHAR_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+static ORIG_MAX_UNITS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HAS_FREE_SLOT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CAN_ADD: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CAN_ADD_UNIT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_HAS_FREE_UNIT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ADD_CHAR: AtomicUsize = AtomicUsize::new(0);
+static DETOURS: OnceLock<Vec<(&'static str, usize, RawDetour)>> = OnceLock::new();
+
+extern "system" {
+    fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> i32;
+}
+unsafe fn readable(p: usize, n: usize) -> bool { p >= 0x10000 && IsBadReadPtr(p as *const _, n) == 0 }
+unsafe fn rq(p: usize) -> usize { if readable(p, 8) { core::ptr::read_unaligned(p as *const usize) } else { 0 } }
+unsafe fn rd32(p: usize) -> u32 { if readable(p, 4) { core::ptr::read_unaligned(p as *const u32) } else { 0 } }
+unsafe fn rd8(p: usize) -> u8 { if readable(p, 1) { core::ptr::read_unaligned(p as *const u8) } else { 0 } }
+fn base() -> usize { BASE.load(Ordering::Relaxed) }
+
+pub fn cfg_enabled() -> bool { crate::build::hook_enabled(KEY) }
+
+// --------------------------------------------------------------------------------------------
+// force model reads (field meanings: RE_NOTES.md §2-3)
+// --------------------------------------------------------------------------------------------
+
+/// Retinue group count = force+0x5e8 -> +0x24 (what the holder's vf48 returns).
+unsafe fn group_count(force: usize) -> u32 { rd32(rq(force + 0x5e8) + 0x24) }
+
+/// Owning faction id: [[force+0xd8]] + 8.
+unsafe fn faction_id(force: usize) -> u32 {
+    let h = rq(force + 0xd8);
+    if h == 0 { return 0; }
+    let f = rq(h);
+    if f == 0 { 0 } else { rd32(f + 8) }
+}
+
+/// The engine's 21/14 flag: FUN_1417c37a0(force+0x938) = `test byte [rcx+8],0xfd ; sete al`.
+unsafe fn unit_flag(force: usize) -> bool { rd8(force + 0x938 + 8) & 0xfd == 0 }
+
+fn gated_id(id: u32) -> bool {
+    if id == 0 { return false; }
+    let n = GATE_N.load(Ordering::Acquire).min(GATE_MAX);
+    (0..n).any(|i| GATE[i].load(Ordering::Relaxed) == id)
+}
+unsafe fn gated(force: usize) -> bool { force != 0 && GATE_N.load(Ordering::Relaxed) != 0 && gated_id(faction_id(force)) }
+unsafe fn group_cap(force: usize) -> u32 { if gated(force) { 4 } else { 3 } }
+/// Unit cap as the engine computes it, raised to 28 for gated forces with the 21 flag.
+unsafe fn unit_cap(force: usize) -> u32 {
+    if !unit_flag(force) { 14 } else if gated(force) { 28 } else { 21 }
+}
+
+/// Force behind a retinue holder, or 0 if the holder is not the force's own (+0x780) holder.
+unsafe fn holder_force(holder: usize) -> usize {
+    if holder == 0 || rq(holder) != base() + RVA_HOLDER_VT { return 0; }
+    rq(holder + 8)
+}
+
+/// Units in the force, via the holder's own vf38 (as the engine checks do).
+unsafe fn holder_units(holder: usize) -> u32 {
+    let vt = rq(holder);
+    let f = rq(vt + 0x38);
+    if f == 0 { return u32::MAX; }
+    let vf: unsafe extern "system" fn(usize) -> u32 = core::mem::transmute(f);
+    vf(holder)
+}
+
+/// Character-led groups: retinue +0x70 -> commander link -> vf38 = commander character (0 = none).
+/// Same walk as the engine's own add-character function (0x14140d730 loop).
+unsafe fn character_groups(force: usize) -> u32 {
+    let c = rq(force + 0x5e8);
+    let n = rd32(c + 0x24).min(16) as usize;
+    let arr = rq(c + 0x28);
+    let mut k = 0;
+    for i in 0..n {
+        let ret = rq(rq(arr + i * 8));
+        let link = rq(ret + 0x70);
+        if link == 0 { continue; }
+        let obj = rq(link);
+        let vt = rq(obj);
+        let f = rq(vt + 0x38);
+        if f == 0 { continue; }
+        let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(f);
+        if vf(obj) != 0 { k += 1; }
+    }
+    k
+}
+
+// --------------------------------------------------------------------------------------------
+// detours
+// --------------------------------------------------------------------------------------------
+
+type FnU32 = unsafe extern "system" fn(usize) -> u32;
+type FnB = unsafe extern "system" fn(usize) -> u8;
+type FnBU = unsafe extern "system" fn(usize, u32) -> u8;
+type FnBP = unsafe extern "system" fn(usize, usize) -> u8;
+type FnAdd = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+
+unsafe extern "system" fn max_units_detour(force: usize) -> u32 {
+    let orig: FnU32 = core::mem::transmute(ORIG_MAX_UNITS.load(Ordering::Relaxed));
+    let r = orig(force);
+    if r == 21 && gated(force) {
+        C_WIDENED.fetch_add(1, Ordering::Relaxed);
+        return 28;
+    }
+    r
+}
+
+unsafe extern "system" fn has_free_slot_detour(holder: usize) -> u8 {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    let force = holder_force(holder);
+    if force == 0 {
+        let orig: FnB = core::mem::transmute(ORIG_HAS_FREE_SLOT.load(Ordering::Relaxed));
+        return orig(holder);
+    }
+    let n = group_count(force);
+    let ok = n < group_cap(force);
+    if ok && n >= 3 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    ok as u8
+}
+
+unsafe extern "system" fn can_add_detour(holder: usize, units: u32) -> u8 {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    let force = holder_force(holder);
+    if force == 0 {
+        let orig: FnBU = core::mem::transmute(ORIG_CAN_ADD.load(Ordering::Relaxed));
+        return orig(holder, units);
+    }
+    let n = group_count(force);
+    if n >= group_cap(force) { return 0; }
+    let total = holder_units(holder).saturating_add(units);
+    let ok = total <= unit_cap(force);
+    if ok && (n >= 3 || total > 21) { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    ok as u8
+}
+
+unsafe extern "system" fn can_add_unit_detour(holder: usize, item: usize) -> u8 {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    let force = holder_force(holder);
+    if force == 0 || !gated(force) {
+        let orig: FnBP = core::mem::transmute(ORIG_CAN_ADD_UNIT.load(Ordering::Relaxed));
+        return orig(holder, item);
+    }
+    // vanilla: the item's +0x34 byte must match the force's 21/14 flag ((byte == 0) == flag)
+    let flag = unit_flag(force);
+    if (rd8(item + 0x34) == 0) != flag { return 0; }
+    let u = holder_units(holder);
+    let ok = u < unit_cap(force);
+    if ok && u >= 21 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    ok as u8
+}
+
+unsafe extern "system" fn has_free_unit_detour(holder: usize) -> u8 {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    let force = holder_force(holder);
+    if force == 0 || !gated(force) {
+        let orig: FnB = core::mem::transmute(ORIG_HAS_FREE_UNIT.load(Ordering::Relaxed));
+        return orig(holder);
+    }
+    let u = holder_units(holder);
+    let ok = u < unit_cap(force);
+    if ok && u >= 21 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    ok as u8
+}
+
+/// A1: add a character as a new retinue of `force`. The engine's own `count < 3` test inside is
+/// raised to 4 (imm patch), so this entry check is the real cap: vanilla 3 for ungated forces;
+/// gated forces may reach 4 groups but never 4 character-led ones.
+unsafe extern "system" fn add_char_detour(force: usize, a: usize, b: usize, ch: usize) -> usize {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    let n = group_count(force);
+    if n >= 3 {
+        if !gated(force) || n >= 4 { return 0; }
+        if character_groups(force) >= 3 {
+            C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        C_WIDENED.fetch_add(1, Ordering::Relaxed);
+    }
+    let orig: FnAdd = core::mem::transmute(ORIG_ADD_CHAR.load(Ordering::Relaxed));
+    orig(force, a, b, ch)
+}
+
+// --------------------------------------------------------------------------------------------
+// mid-function stubs (B1, U3): helpers called from hand-assembled code
+// --------------------------------------------------------------------------------------------
+
+/// B1: 1 when the UI must refuse (vanilla: container count >= 3), as the `jae` condition.
+unsafe extern "system" fn b1_full(force: usize, count: u32) -> u32 {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    let full = count >= group_cap(force);
+    if !full && count >= 3 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    full as u32
+}
+
+/// U3: the unit cap the loop compares against (vanilla: flag ? 21 : 14).
+unsafe extern "system" fn u3_cap(force: usize, flag: u32) -> u32 {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    if flag & 0xff == 0 { 14 } else if gated(force) { 28 } else { 21 }
+}
+
+const SAVE: [u8; 11] = [0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]; // push rax rcx rdx r8 r9 r10 r11
+const RESTORE: [u8; 11] = [0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58]; // pop r11 r10 r9 r8 rdx rcx rax
+
+fn abs_jmp(s: &mut Vec<u8>, to: usize) {
+    s.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    s.extend_from_slice(&(to as u64).to_le_bytes());
+}
+
+/// B1 stub. At the site rax = force, rcx = container. Replaces `cmp dword [rcx+0x24],3 ; jae T`.
+pub(crate) fn build_b1_stub(helper: usize, cont: usize, full: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(&SAVE);
+    s.extend_from_slice(&[0x8b, 0x51, 0x24]); // mov edx,[rcx+0x24]
+    s.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx,rax
+    s.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // sub rsp,0x28 (7 pushes + 0x28: 16-aligned)
+    s.extend_from_slice(&[0x48, 0xb8]);
+    s.extend_from_slice(&(helper as u64).to_le_bytes()); // mov rax,helper
+    s.extend_from_slice(&[0xff, 0xd0]); // call rax
+    s.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]); // add rsp,0x28
+    s.extend_from_slice(&[0x85, 0xc0]); // test eax,eax
+    s.extend_from_slice(&RESTORE); // pops keep the flags
+    s.extend_from_slice(&[0x75, 14]); // jnz -> full jump (skip the 14-byte cont jump)
+    abs_jmp(&mut s, cont);
+    abs_jmp(&mut s, full);
+    s
+}
+
+/// U3 stub. At the site eax = units, dil = flag, [rbp-0x71] = force. Replaces
+/// `mov ecx,0xe ; mov edx,0x15 ; cmovne ecx,edx ; cmp eax,ecx ; jae T` (ecx = cap, edx = 0x15 after).
+pub(crate) fn build_u3_stub(helper: usize, cont: usize, full: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(&SAVE);
+    s.extend_from_slice(&[0x48, 0x8b, 0x4d, 0x8f]); // mov rcx,[rbp-0x71]
+    s.extend_from_slice(&[0x40, 0x0f, 0xb6, 0xd7]); // movzx edx,dil
+    s.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]);
+    s.extend_from_slice(&[0x48, 0xb8]);
+    s.extend_from_slice(&(helper as u64).to_le_bytes());
+    s.extend_from_slice(&[0xff, 0xd0]);
+    s.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]);
+    s.extend_from_slice(&[0x89, 0x44, 0x24, 0x28]); // mov [rsp+0x28],eax : the saved rcx slot (see the stack note)
+    s.extend_from_slice(&RESTORE); // rcx comes back as the cap (low dword; upper bits as saved)
+    s.extend_from_slice(&[0x89, 0xc9]); // mov ecx,ecx (zero the upper half, as `mov ecx,imm` did)
+    s.extend_from_slice(&[0xba, 0x15, 0, 0, 0]); // mov edx,0x15
+    s.extend_from_slice(&[0x39, 0xc8]); // cmp eax,ecx
+    s.extend_from_slice(&[0x73, 14]); // jae -> full jump
+    abs_jmp(&mut s, cont);
+    abs_jmp(&mut s, full);
+    s
+}
+// Stack after SAVE: [rsp+0x00]=r11 +0x08=r10 +0x10=r9 +0x18=r8 +0x20=rdx +0x28=rcx +0x30=rax.
+// After `add rsp,0x28` the frame is back at SAVE's rsp, so the saved rcx is at [rsp+0x28].
+
+// --------------------------------------------------------------------------------------------
+// install
+// --------------------------------------------------------------------------------------------
+
+unsafe fn sig_ok(b: usize) -> Result<(), String> {
+    let mut bad = Vec::new();
+    for (name, rva, want) in SIGS.iter() {
+        if crate::engineguard::bytes_at::<24>(b + rva).as_ref() != Some(want) {
+            let first = rd8(b + rva);
+            let why = if first == 0xe9 || first == 0xff { " (already hooked: another native mod, e.g. Alex Zhao's z_alex_army_limit DLL?)" } else { "" };
+            bad.push(format!("{name}{why}"));
+        }
+    }
+    if rq(b + RVA_HOLDER_VT + 0x48) != b + 0x145fa50 { bad.push("holder vtable slot 0x48".into()); }
+    if bad.is_empty() { Ok(()) } else { Err(format!("signature mismatch: {}", bad.join(", "))) }
+}
+
+unsafe fn install_inner(b: usize) -> Result<(), String> {
+    sig_ok(b)?;
+    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 6] = [
+        ("captain_max_units", RVA_MAX_UNITS, max_units_detour as *const () as usize, &ORIG_MAX_UNITS),
+        ("captain_has_free_slot", RVA_HAS_FREE_SLOT, has_free_slot_detour as *const () as usize, &ORIG_HAS_FREE_SLOT),
+        ("captain_can_add", RVA_CAN_ADD, can_add_detour as *const () as usize, &ORIG_CAN_ADD),
+        ("captain_can_add_unit", RVA_CAN_ADD_UNIT, can_add_unit_detour as *const () as usize, &ORIG_CAN_ADD_UNIT),
+        ("captain_has_free_unit", RVA_HAS_FREE_UNIT, has_free_unit_detour as *const () as usize, &ORIG_HAS_FREE_UNIT),
+        ("captain_add_char", RVA_ADD_CHAR, add_char_detour as *const () as usize, &ORIG_ADD_CHAR),
+    ];
+    let mut made = Vec::new();
+    for (name, rva, det, orig) in specs {
+        let d = RawDetour::new((b + rva) as *const (), det as *const ()).map_err(|e| format!("{name}: {e}"))?;
+        orig.store(d.trampoline() as *const () as usize, Ordering::SeqCst);
+        made.push((name, b + rva, d));
+    }
+    // stubs first (pages near their sites), so a failure here writes nothing
+    let b1_stub = crate::engineguard::alloc_near(b + RVA_B1).ok_or("no stub page near B1")?;
+    let u3_stub = crate::engineguard::alloc_near(b + RVA_U3).ok_or("no stub page near U3")?;
+    let b1 = build_b1_stub(b1_full as *const () as usize, b + RVA_B1 + 10, b + 0x3122fe5);
+    let u3 = build_u3_stub(u3_cap as *const () as usize, b + RVA_U3 + 21, b + 0x1422a9e);
+    core::ptr::copy_nonoverlapping(b1.as_ptr(), b1_stub as *mut u8, b1.len());
+    core::ptr::copy_nonoverlapping(u3.as_ptr(), u3_stub as *mut u8, u3.len());
+    crate::engineguard::make_executable(b1_stub, b1.len());
+    crate::engineguard::make_executable(u3_stub, u3.len());
+
+    let detours = DETOURS.get_or_init(|| made);
+    let mut enabled: Vec<&RawDetour> = Vec::new();
+    let rollback = |enabled: &[&RawDetour]| {
+        for d in enabled {
+            let _ = crate::freeze::with_threads_frozen(0, 0, || d.disable());
+        }
+    };
+    for (name, t, d) in detours.iter() {
+        let before: [u8; 16] = crate::engineguard::bytes_at(*t).unwrap_or([0; 16]);
+        if let Err(e) = crate::freeze::with_threads_frozen(*t, 16, || d.enable()).map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
+            rollback(&enabled);
+            return Err(format!("enabling {name}: {e}; rolled back"));
+        }
+        crate::status::record_patch(name, KEY, *t, before, crate::engineguard::bytes_at(*t).unwrap_or([0; 16]));
+        crate::crash::hook_installed(name, KEY, *t);
+        enabled.push(d);
+    }
+    let jmp = |site: usize, stub: usize, len: usize| -> Vec<u8> {
+        let mut v = vec![0xe9];
+        v.extend_from_slice(&((stub as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+        v.resize(len, 0x90);
+        v
+    };
+    let patches: [(&'static str, usize, Vec<u8>); 3] = [
+        ("captain_add_char_imm", b + RVA_ADD_CHAR_IMM, vec![0x04]),
+        ("captain_ui_appoint", b + RVA_B1, jmp(b + RVA_B1, b1_stub, 10)),
+        ("captain_unit_loop", b + RVA_U3, jmp(b + RVA_U3, u3_stub, 21)),
+    ];
+    for (name, at, bytes) in patches.iter() {
+        if let Err(e) = crate::engineguard::write_code_for(name, KEY, *at, bytes) {
+            rollback(&enabled);
+            return Err(format!("patching {name}: {e}; detours rolled back (earlier byte patches stay; restart without the key)"));
+        }
+    }
+    Ok(())
+}
+
+pub fn install(t: &Table) {
+    let b = t.base();
+    BASE.store(b, Ordering::Relaxed);
+    if !cfg_enabled() {
+        let _ = STATE.set("off (cfg captain_retinue=0)".into());
+        log!("captain retinue: off (cfg {KEY}=0)");
+        return;
+    }
+    match unsafe { install_inner(b) } {
+        Ok(()) => {
+            INSTALLED.store(true, Ordering::SeqCst);
+            let _ = STATE.set("installed".into());
+            log!("captain retinue installed: 6 detours + 3 code patches (inert until the gate is set)");
+        }
+        Err(e) => {
+            let _ = STATE.set(format!("not installed: {e}"));
+            log!("captain retinue not installed: {e}");
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------------------
+// Lua natives
+// --------------------------------------------------------------------------------------------
+
+unsafe fn force_from_arg(l: *mut LuaState, idx: c_int, cqi: u32) -> Result<usize, String> {
+    let api = lua::api().ok_or("lua api missing")?;
+    let ty = (api.type_)(l, idx);
+    if ty != lua::LUA_TLIGHTUSERDATA && ty != lua::LUA_TUSERDATA { return Err(format!("arg {idx} is not a script object")); }
+    let p = (api.touserdata)(l, idx) as usize;
+    if p == 0 { return Err("null userdata".into()); }
+    let vt = base() + RVA_FORCE_VT;
+    for c in [p, rq(p), rq(p + 0x18), rq(rq(p) + 0x18), rq(rq(p + 8) + 0x18), rq(rq(rq(p) + 8) + 0x18)] {
+        if c != 0 && rq(c) == vt && rd32(c + 8) == cqi { return Ok(c); }
+    }
+    Err(format!("military force {cqi} not found behind arg {idx}"))
+}
+
+/// se_captain_gate_set("id,id,...") -> n   (faction ids as se_captain_probe reports them; "" clears)
+unsafe extern "C" fn se_captain_gate_set(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let text = lua::to_str(l, 1);
+    let ids: Vec<u32> = text.split(',').filter_map(|s| s.trim().parse::<u32>().ok()).filter(|&v| v != 0).take(GATE_MAX).collect();
+    GATE_N.store(0, Ordering::Release);
+    for (i, v) in ids.iter().enumerate() { GATE[i].store(*v, Ordering::Relaxed); }
+    GATE_N.store(ids.len(), Ordering::Release);
+    (api.pushinteger)(l, ids.len() as isize);
+    1
+}
+
+/// se_captain_probe(query_military_force, cqi) -> "groups=..;char_groups=..;units=..;fid=..;flag=..;gated=..;cap=..;ucap=.."
+unsafe extern "C" fn se_captain_probe(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let cqi = (api.tointeger)(l, 2) as u32;
+    match force_from_arg(l, 1, cqi) {
+        Ok(f) => {
+            let holder = f + 0x780;
+            let units = if holder_force(holder) == f { holder_units(holder) } else { u32::MAX };
+            let s = format!(
+                "groups={};char_groups={};units={};fid={};flag={};gated={};cap={};ucap={}",
+                group_count(f), character_groups(f), units, faction_id(f), unit_flag(f) as u8, gated(f) as u8, group_cap(f), unit_cap(f)
+            );
+            lua::push_str(l, &s);
+            1
+        }
+        Err(e) => {
+            (api.pushnil)(l);
+            lua::push_str(l, &e);
+            2
+        }
+    }
+}
+
+pub fn info() -> String {
+    let n = GATE_N.load(Ordering::Acquire).min(GATE_MAX);
+    let ids: Vec<String> = (0..n).map(|i| GATE[i].load(Ordering::Relaxed).to_string()).collect();
+    format!(
+        "installed={};gate={};calls={};widened={};char_refused={};state={}",
+        INSTALLED.load(Ordering::Relaxed) as u8, ids.join(","), C_CALLS.load(Ordering::Relaxed),
+        C_WIDENED.load(Ordering::Relaxed), C_CHAR_REFUSED.load(Ordering::Relaxed),
+        STATE.get().map(String::as_str).unwrap_or("not run")
+    )
+}
+
+/// se_captain_info() -> "installed=1;gate=..;calls=N;widened=N;char_refused=N;state=.."
+unsafe extern "C" fn se_captain_info(l: *mut LuaState) -> c_int {
+    lua::push_str(l, &info());
+    1
+}
+
+pub unsafe fn register(l: *mut LuaState) {
+    lua::set_global_fn(l, "se_captain_info", se_captain_info);
+    lua::set_global_fn(l, "se_captain_probe", se_captain_probe);
+    if INSTALLED.load(Ordering::Relaxed) {
+        lua::set_global_fn(l, "se_captain_gate_set", se_captain_gate_set);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn abs_target(s: &[u8], at: usize) -> u64 {
+        assert_eq!(&s[at..at + 6], &[0xff, 0x25, 0, 0, 0, 0]);
+        u64::from_le_bytes(s[at + 6..at + 14].try_into().unwrap())
+    }
+
+    #[test]
+    fn b1_stub_layout() {
+        let s = build_b1_stub(0x1111, 0x2222, 0x3333);
+        // the last two instructions are the two absolute jumps: cont, then full
+        let n = s.len();
+        assert_eq!(abs_target(&s, n - 28), 0x2222);
+        assert_eq!(abs_target(&s, n - 14), 0x3333);
+        // jnz rel8 right before them skips exactly the cont jump
+        assert_eq!(&s[n - 30..n - 28], &[0x75, 14]);
+        assert_eq!(&s[..SAVE.len()], &SAVE);
+        let r = n - 30 - RESTORE.len();
+        assert_eq!(&s[r..r + RESTORE.len()], &RESTORE);
+        assert_eq!(&s[r - 2..r], &[0x85, 0xc0]); // test eax,eax before the pops
+    }
+
+    #[test]
+    fn u3_stub_layout() {
+        let s = build_u3_stub(0x1111, 0x2222, 0x3333);
+        let n = s.len();
+        assert_eq!(abs_target(&s, n - 28), 0x2222);
+        assert_eq!(abs_target(&s, n - 14), 0x3333);
+        assert_eq!(&s[n - 30..n - 28], &[0x73, 14]); // jae
+        assert_eq!(&s[n - 32..n - 30], &[0x39, 0xc8]); // cmp eax,ecx
+        // the cap goes into the saved rcx slot: 7 pushes, rcx was pushed second -> [rsp+0x28]
+        let w = s.windows(4).position(|w| w == [0x89, 0x44, 0x24, 0x28]);
+        assert!(w.is_some());
+        assert!(w.unwrap() < n - 32 - RESTORE.len());
+    }
+
+    #[test]
+    fn sigs_hex() {
+        assert_eq!(SIGS[0].2[0..4], [0x48, 0x83, 0xec, 0x28]);
+        assert_eq!(SIGS[6].2[0..3], [0x83, 0xf8, 0x03]);
+        assert_eq!(RVA_ADD_CHAR_IMM - 2, 0x140d686);
+    }
+
+    #[test]
+    fn gate_ids() {
+        GATE_N.store(0, Ordering::SeqCst);
+        assert!(!gated_id(5));
+        GATE[0].store(5, Ordering::SeqCst);
+        GATE[1].store(9, Ordering::SeqCst);
+        GATE_N.store(2, Ordering::SeqCst);
+        assert!(gated_id(9) && gated_id(5) && !gated_id(7) && !gated_id(0));
+        GATE_N.store(0, Ordering::SeqCst);
+    }
+}
