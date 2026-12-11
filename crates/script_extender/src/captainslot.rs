@@ -42,6 +42,9 @@ const RVA_ADD_CHAR: usize = 0x140d660;
 /// shared "add a character as a new retinue" core: called by A1 (UI appoint), the create fill and the
 /// script/model command path (0x141933ad0 / 0x141933cc0); rcx = force, then its own can_add check
 const RVA_ADD_CORE: usize = 0x140b610;
+/// script/model "add existing character as retinue": (force, character, ...); its 5th arg = 0 means
+/// "check can_add" (script add_existing_character_as_retinue: 0x14158fc30 -> 0x141a6ab70 -> 0x141a58e70 -> here)
+const RVA_ADD_EXISTING: usize = 0x140b300;
 const RVA_ADD_CHAR_IMM: usize = 0x140d688; // the 03 of `83 f8 03` at 0x140d686
 const RVA_B1: usize = 0x3122e88;
 const RVA_U3: usize = 0x14227e8;
@@ -50,7 +53,7 @@ const RVA_HOLDER_VT: usize = 0x34601c8;
 /// MILITARY_FORCE vtable (siege.rs FORCE_VT_RVA)
 const RVA_FORCE_VT: usize = 0x3460298;
 
-const SIGS: [(&str, usize, [u8; 24]); 10] = [
+const SIGS: [(&str, usize, [u8; 24]); 11] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -61,6 +64,7 @@ const SIGS: [(&str, usize, [u8; 24]); 10] = [
     ("ui_appoint_cmp", RVA_B1, hex24("837924030f8353010000488b80d80000004885c07405488b")),
     ("unit_loop_cap", RVA_U3, hex24("b90e000000ba150000000f45ca3bc10f83a10200008b45ab")),
     ("add_char_core", RVA_ADD_CORE, hex24("48895c240848896c24184889742420574881ec8000000048")),
+    ("add_char_existing", RVA_ADD_EXISTING, hex24("48895c240848896c24184889742420574881ec8000000048")),
 ];
 
 const fn hex24(s: &str) -> [u8; 24] {
@@ -102,6 +106,7 @@ static ORIG_CAN_ADD_UNIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_HAS_FREE_UNIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ADD_CHAR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ADD_CORE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ADD_EXISTING: AtomicUsize = AtomicUsize::new(0);
 static DETOURS: OnceLock<Vec<(&'static str, usize, RawDetour)>> = OnceLock::new();
 
 extern "system" {
@@ -140,9 +145,16 @@ fn gated_id(id: u32) -> bool {
 }
 unsafe fn gated(force: usize) -> bool { force != 0 && GATE_N.load(Ordering::Relaxed) != 0 && gated_id(faction_id(force)) }
 unsafe fn group_cap(force: usize) -> u32 { if gated(force) { 4 } else { 3 } }
-/// Unit cap as the engine computes it, raised to 28 for gated forces with the 21 flag.
+/// Unit cap as the engine computes it, raised to 28 only while a gated force really has 4 groups:
+/// a gated force with 3 or fewer groups answers exactly like vanilla (live t3: a 28 cap on a 2-group
+/// army made the UI walk unit slots with no group and CTD on a general's death, CCO 0x14300af4d).
 unsafe fn unit_cap(force: usize) -> u32 {
-    if !unit_flag(force) { 14 } else if gated(force) { 28 } else { 21 }
+    if !unit_flag(force) { 14 } else if gated(force) && group_count(force) >= 4 { 28 } else { 21 }
+}
+
+/// Unit cap while a NEW group is being added (can_add): the 4th group of a gated force brings its units.
+unsafe fn unit_cap_adding(force: usize, n: u32) -> u32 {
+    if !unit_flag(force) { 14 } else if gated(force) && n >= 3 { 28 } else { unit_cap(force) }
 }
 
 /// Force behind a retinue holder, or 0 if the holder is not the force's own (+0x780) holder.
@@ -158,6 +170,18 @@ unsafe fn holder_units(holder: usize) -> u32 {
     if f == 0 { return u32::MAX; }
     let vf: unsafe extern "system" fn(usize) -> u32 = core::mem::transmute(f);
     vf(holder)
+}
+
+/// The force a character is in, as 0x141a53cd0 reads it ([[ch+0xf0]]+0xbe8 -> [..]); 0 when none.
+/// A dead general's group keeps its link to him (it becomes a captain group), but he has no force.
+unsafe fn commander_force(ch: usize) -> usize {
+    let p = rq(ch + 0xf0);
+    if p == 0 { return 0; }
+    let q = rq(p);
+    if q == 0 { return 0; }
+    let f = rq(q + 0xbe8);
+    if f == 0 { return 0; }
+    rq(f)
 }
 
 /// Character-led groups: retinue +0x70 -> commander link -> vf38 = commander character (0 = none).
@@ -176,7 +200,8 @@ unsafe fn character_groups(force: usize) -> u32 {
         let f = rq(vt + 0x38);
         if f == 0 { continue; }
         let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(f);
-        if vf(obj) != 0 { k += 1; }
+        let ch = vf(obj);
+        if ch != 0 && commander_force(ch) == force { k += 1; }
     }
     k
 }
@@ -194,7 +219,7 @@ type FnAdd = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
 unsafe extern "system" fn max_units_detour(force: usize) -> u32 {
     let orig: FnU32 = core::mem::transmute(ORIG_MAX_UNITS.load(Ordering::Relaxed));
     let r = orig(force);
-    if r == 21 && gated(force) {
+    if r == 21 && gated(force) && group_count(force) >= 4 {
         C_WIDENED.fetch_add(1, Ordering::Relaxed);
         return 28;
     }
@@ -224,7 +249,7 @@ unsafe extern "system" fn can_add_detour(holder: usize, units: u32) -> u8 {
     let n = group_count(force);
     if n >= group_cap(force) { return 0; }
     let total = holder_units(holder).saturating_add(units);
-    let ok = total <= unit_cap(force);
+    let ok = total <= unit_cap_adding(force, n);
     if ok && (n >= 3 || total > 21) { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
     ok as u8
 }
@@ -291,6 +316,17 @@ unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: u
     orig(force, a, b, c, d, e)
 }
 
+/// Same rule on the script / model "add existing character" entry (it has its own can_add check).
+unsafe extern "system" fn add_existing_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+    C_CALLS.fetch_add(1, Ordering::Relaxed);
+    if gated(force) && group_count(force) >= 3 && character_groups(force) >= 3 {
+        C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let orig: FnCore = core::mem::transmute(ORIG_ADD_EXISTING.load(Ordering::Relaxed));
+    orig(force, a, b, c, d, e)
+}
+
 // --------------------------------------------------------------------------------------------
 // mid-function stubs (B1, U3): helpers called from hand-assembled code
 // --------------------------------------------------------------------------------------------
@@ -306,7 +342,7 @@ unsafe extern "system" fn b1_full(force: usize, count: u32) -> u32 {
 /// U3: the unit cap the loop compares against (vanilla: flag ? 21 : 14).
 unsafe extern "system" fn u3_cap(force: usize, flag: u32) -> u32 {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
-    if flag & 0xff == 0 { 14 } else if gated(force) { 28 } else { 21 }
+    if flag & 0xff == 0 { 14 } else if gated(force) && group_count(force) >= 4 { 28 } else { 21 }
 }
 
 const SAVE: [u8; 11] = [0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]; // push rax rcx rdx r8 r9 r10 r11
@@ -380,7 +416,7 @@ unsafe fn sig_ok(b: usize) -> Result<(), String> {
 
 unsafe fn install_inner(b: usize) -> Result<(), String> {
     sig_ok(b)?;
-    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 7] = [
+    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 8] = [
         ("captain_max_units", RVA_MAX_UNITS, max_units_detour as *const () as usize, &ORIG_MAX_UNITS),
         ("captain_has_free_slot", RVA_HAS_FREE_SLOT, has_free_slot_detour as *const () as usize, &ORIG_HAS_FREE_SLOT),
         ("captain_can_add", RVA_CAN_ADD, can_add_detour as *const () as usize, &ORIG_CAN_ADD),
@@ -388,6 +424,7 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
         ("captain_has_free_unit", RVA_HAS_FREE_UNIT, has_free_unit_detour as *const () as usize, &ORIG_HAS_FREE_UNIT),
         ("captain_add_char", RVA_ADD_CHAR, add_char_detour as *const () as usize, &ORIG_ADD_CHAR),
         ("captain_add_core", RVA_ADD_CORE, add_core_detour as *const () as usize, &ORIG_ADD_CORE),
+        ("captain_add_existing", RVA_ADD_EXISTING, add_existing_detour as *const () as usize, &ORIG_ADD_EXISTING),
     ];
     let mut made = Vec::new();
     for (name, rva, det, orig) in specs {
@@ -454,7 +491,7 @@ pub fn install(t: &Table) {
         Ok(()) => {
             INSTALLED.store(true, Ordering::SeqCst);
             let _ = STATE.set("installed".into());
-            log!("captain retinue installed: 7 detours + 3 code patches (inert until the gate is set)");
+            log!("captain retinue installed: 8 detours + 3 code patches (inert until the gate is set)");
         }
         Err(e) => {
             let _ = STATE.set(format!("not installed: {e}"));
