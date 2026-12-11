@@ -65,6 +65,7 @@ mod captainslot;
 mod battlefix;
 mod attributes;
 mod reinforce;
+mod victory;
 mod status;
 
 static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
@@ -184,6 +185,7 @@ fn bootstrap() {
     attributes::install(&table);
     crash::boot("reinforce");
     reinforce::install(&table);
+    victory::install(&table);
     ainudge::install(&table);
     ainudge::install_equipment(&table);
     ainudge::install_court(&table);
