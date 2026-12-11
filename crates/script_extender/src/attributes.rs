@@ -1,8 +1,10 @@
 //! 190E unit attributes (worker attributes, 10 Dec 2026). Notes and RE:
 //! 190Expanded Beta\Output\Batch1210\Attributes\ (RE_NOTES.md, PORT_PLAN.md).
 //!
-//! The engine keeps a unit's attributes as a u64 mask at `[battle_unit+0x328]+0x36f8`, tested by
-//! exe 0xa57340(mask_ptr, bit). The DB key -> bit parser (0xb4c940, called at 0xb40ac5) gives any
+//! The engine keeps a unit's attributes in a struct at `[battle_unit+0x328]+0x36f8`, tested by
+//! exe 0xa57340(struct, bit): bit < 48 and !(+0x28 & b) and ((+0x18 | +0x20) & b). +0x18 / +0x20 are
+//! "has" masks, +0x28 a "removed" mask; the native test refuses every bit >= 48 (read 11 Dec), so
+//! this module never calls it and reads the masks itself. Writes go to +0x20 only. The DB key -> bit parser (0xb4c940, called at 0xb40ac5) gives any
 //! key it does not know bit 48, so brand-new keys do nothing without this module (tested in game
 //! 10 Dec, no SE: the keys show no icon and change nothing).
 //!
@@ -43,17 +45,26 @@ type P = *mut c_void;
 pub const F_STEADY: usize = 0;
 pub const F_OATH: usize = 1;
 pub const F_MOUNTAIN: usize = 2;
-pub const N_FEATURES: usize = 3;
-pub const KEYS: [&str; N_FEATURES] = ["attr_steady_ranks", "attr_oathbound", "attr_mountain_born"];
-/// DB keys (unit_attributes_tables) and their bits, same order as the features.
-pub const ATTR_KEYS: [&str; N_FEATURES] = ["190e_steady_ranks", "190e_oathbound", "190e_mountain_born"];
-pub const ATTR_BITS: [u32; N_FEATURES] = [57, 58, 59];
+pub const F_EXPENDABLE: usize = 3;
+pub const N_FEATURES: usize = 4;
+pub const KEYS: [&str; N_FEATURES] = ["attr_steady_ranks", "attr_oathbound", "attr_mountain_born", "attr_expendable"];
+/// DB keys (unit_attributes_tables) and their bits, same order as the features. Expendable is
+/// Alex Zhao's (ported with permission): his reused key `mounted_fire` (native bit 29, unused by
+/// vanilla and 190E units, no native test) moves to his bit 56, exactly as his DLL does.
+pub const ATTR_KEYS: [&str; N_FEATURES] = ["190e_steady_ranks", "190e_oathbound", "190e_mountain_born", "mounted_fire"];
+pub const ATTR_BITS: [u32; N_FEATURES] = [57, 58, 59, 56];
+/// What the parser gives each key natively (48 = unknown; mounted_fire = 29).
+const NATIVE_BITS: [u32; N_FEATURES] = [48, 48, 48, 29];
+/// Keys se_attr_force_grant accepts (Expendable is a DB-only drawback, never granted).
+const GRANTABLE: [bool; N_FEATURES] = [true, true, true, false];
 
 const BIT_UNKNOWN: u32 = 48; // what the parser gives an unknown key
+const _: () = assert!(BIT_UNKNOWN == 48);
 const BIT_UNBREAKABLE: u32 = 40;
 const MARK_GRANTS_DONE: u32 = 61;
 const MARK_GENERAL_LOST: u32 = 62;
 const MARK_SE_UNBREAKABLE: u32 = 63;
+const MARKERS: u64 = (1u64 << MARK_GRANTS_DONE) | (1u64 << MARK_GENERAL_LOST) | (1u64 << MARK_SE_UNBREAKABLE);
 
 const MORALE_GENERAL_ALIVE: u32 = 4;
 const MORALE_GENERAL_LOST: [u32; 3] = [22, 23, 24];
@@ -68,7 +79,6 @@ const FATIGUE_SITE: [u8; 8] = [0xf3, 0x0f, 0x10, 0x87, 0x78, 0x02, 0x00, 0x00]; 
 const FATIGUE_NEXT: [u8; 7] = [0x0f, 0x2f, 0x05, 0x25, 0x8e, 0xf8, 0x00]; // comiss at +0x22da618
 const RVA_FATIGUE_BACK: usize = 0x22da618;
 const RVA_FATIGUE_SKIP: usize = 0x22da692;
-const RVA_HAS_ATTR: usize = 0xa57340;
 const GRANT_CAP: usize = 256;
 const BIT_EXPENDABLE: u32 = 56; // Alex Zhao's Expendable (his remap): no Steady Ranks grant on top
 
@@ -84,17 +94,18 @@ pub fn wants_morale() -> bool {
 }
 
 static NAMES_ON: AtomicBool = AtomicBool::new(false);
+/// Remap this key at parse time (its cfg key is on): set before the parser hook goes live.
+static CFG_REMAP: [AtomicBool; N_FEATURES] = [const { AtomicBool::new(false) }; N_FEATURES];
 static ON: [AtomicBool; N_FEATURES] = [const { AtomicBool::new(false) }; N_FEATURES];
 static STATES: OnceLock<[String; N_FEATURES + 1]> = OnceLock::new();
 static ORIG_PARSER: AtomicUsize = AtomicUsize::new(0);
 static STR_PTR: AtomicUsize = AtomicUsize::new(0);
 static STR_LEN: AtomicUsize = AtomicUsize::new(0);
-// read by the Mountain Born stub. It calls 0xa57340 without unwind info (a plain bit test that
-// does not throw); a crash inside it would unwind badly.
+// read by the Mountain Born stub (leaf code: no calls, so no unwind info is needed)
 static SE_ATTR_MB_ON: AtomicUsize = AtomicUsize::new(0);
 static SE_ATTR_MB_BACK: AtomicUsize = AtomicUsize::new(0);
 static SE_ATTR_MB_SKIP: AtomicUsize = AtomicUsize::new(0);
-static SE_ATTR_HAS: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_MB_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! counters {
     ($($name:ident),*) => { $(static $name: AtomicU64 = AtomicU64::new(0);)* };
@@ -136,13 +147,15 @@ unsafe extern "C" fn parse_wrap(rec: P, row: P, a3: P, a4: P) -> P {
     bump(&PARSED);
     if r.is_null() || row.is_null() { return r; }
     let bit_p = (r as usize + 8) as *mut u32;
-    if core::ptr::read_unaligned(bit_p) != BIT_UNKNOWN { return r; }
+    let got = core::ptr::read_unaligned(bit_p);
+    if got != BIT_UNKNOWN && !NATIVE_BITS.contains(&got) { return r; }
     let s = (row as usize + 8) as P;
     let ptr: unsafe extern "C" fn(P) -> *const u8 = core::mem::transmute(STR_PTR.load(Ordering::Relaxed));
     let len: unsafe extern "C" fn(P) -> u32 = core::mem::transmute(STR_LEN.load(Ordering::Relaxed));
     let (p, n) = (ptr(s), len(s) as usize);
     if p.is_null() || n == 0 || n > 64 { return r; }
     if let Some(i) = bit_for_key(core::slice::from_raw_parts(p, n)) {
+        if got != NATIVE_BITS[i] || !CFG_REMAP[i].load(Ordering::Relaxed) { return r; }
         core::ptr::write_unaligned(bit_p, ATTR_BITS[i]);
         bump(&REMAPPED);
     }
@@ -178,36 +191,54 @@ unsafe fn install_names(b: usize) -> Result<(), String> {
 // 2-3, 5. morale (called from battlefix::morale_detour)
 // --------------------------------------------------------------------------------------------
 
-/// The unit's mask cell, if readable. `unit` is the morale object's owner (+0x10), the battle unit.
-unsafe fn mask_cell(unit: usize) -> Option<*mut u64> {
+/// Attribute struct layout (exe 0xa57340): offsets from details+0x36f8.
+pub const ATTR_STRUCT: usize = 0x36f8;
+pub const MASK_HAS_A: usize = 0x18;
+pub const MASK_HAS_B: usize = 0x20; // the only mask this module writes
+pub const MASK_REMOVED: usize = 0x28;
+
+/// The attribute struct of a battle unit's details, if any. `unit` is the morale object's owner
+/// (+0x10), the battle unit (details at +0x328).
+unsafe fn attr_struct(unit: usize) -> Option<usize> {
     if unit == 0 { return None; }
     let det = rq(unit + 0x328);
     if det == 0 { return None; }
-    Some((det + 0x36f8) as *mut u64)
+    Some(det + ATTR_STRUCT)
 }
+/// Effective attributes, as 0xa57340 sees them (without its bit < 48 limit).
+#[inline]
+fn effective(a: u64, b: u64, removed: u64) -> u64 { (a | b) & !removed }
+unsafe fn attrs(st: usize) -> u64 {
+    effective(rq(st + MASK_HAS_A) as u64, rq(st + MASK_HAS_B) as u64, rq(st + MASK_REMOVED) as u64)
+}
+/// The "has B" mask cell: the only place this module writes.
+#[inline]
+fn cell_b(st: usize) -> *mut u64 { (st + MASK_HAS_B) as *mut u64 }
 #[inline]
 fn has(m: u64, bit: u32) -> bool { (m >> bit) & 1 != 0 }
 
 /// battlefix::morale_detour calls this first. Some(r) = return r without calling the original.
 pub unsafe fn morale_filter(unit: usize, kind: u32, value: i32) -> Option<usize> {
     if !NAMES_ON.load(Ordering::Relaxed) { return None; }
-    let cell = mask_cell(unit)?;
-    let mut m = core::ptr::read_unaligned(cell);
-    if !has(m, MARK_GRANTS_DONE) {
+    let st = attr_struct(unit)?;
+    let cell = cell_b(st);
+    if !has(core::ptr::read_unaligned(cell), MARK_GRANTS_DONE) {
         probe_unit(unit); // once per unit (the marker below)
-        m |= apply_grants(unit) | (1u64 << MARK_GRANTS_DONE);
-        core::ptr::write_unaligned(cell, m);
+        let add = apply_grants(unit, st) | (1u64 << MARK_GRANTS_DONE);
+        core::ptr::write_unaligned(cell, core::ptr::read_unaligned(cell) | add);
     }
+    let m = attrs(st) | (core::ptr::read_unaligned(cell) & MARKERS); // markers are ours, never "removed"
     if ON[F_STEADY].load(Ordering::Relaxed) && kind == MORALE_FRIENDS_ROUTING && value < 0 && has(m, ATTR_BITS[F_STEADY]) {
         bump(&STEADY_IGNORED);
         return Some(1);
     }
     if ON[F_OATH].load(Ordering::Relaxed) && has(m, ATTR_BITS[F_OATH]) {
         if kind == MORALE_GENERAL_ALIVE && !has(m, MARK_GENERAL_LOST) && !has(m, BIT_UNBREAKABLE) {
-            core::ptr::write_unaligned(cell, m | (1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
+            let b = core::ptr::read_unaligned(cell);
+            core::ptr::write_unaligned(cell, b | (1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
             bump(&OATH_SET);
         } else if MORALE_GENERAL_LOST.contains(&kind) && !has(m, MARK_GENERAL_LOST) {
-            let mut n = m | (1u64 << MARK_GENERAL_LOST);
+            let mut n = core::ptr::read_unaligned(cell) | (1u64 << MARK_GENERAL_LOST);
             if has(m, MARK_SE_UNBREAKABLE) {
                 n &= !((1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
                 bump(&OATH_CLEARED);
@@ -263,7 +294,7 @@ unsafe extern "C" fn se_attr_probe(l: *mut LuaState) -> c_int {
 unsafe fn unit_force(_unit: usize) -> Option<(u32, i32, i32)> { None }
 
 /// Bits granted to this unit's force (0 when none, or the link is unknown).
-unsafe fn apply_grants(unit: usize) -> u64 {
+unsafe fn apply_grants(unit: usize, st: usize) -> u64 {
     let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
     if g.is_empty() { return 0; }
     let Some((cqi, side, pos)) = unit_force(unit) else { bump(&GRANT_NO_LINK); return 0 };
@@ -273,17 +304,15 @@ unsafe fn apply_grants(unit: usize) -> u64 {
         // OPEN RE: retinue membership and unit class in battle; until then only "all" applies
         if force && e.filter == Filter::All { bits |= 1u64 << e.bit; }
     }
-    if let Some(cell) = mask_cell(unit) {
-        if has(core::ptr::read_unaligned(cell), BIT_EXPENDABLE) { bits &= !(1u64 << ATTR_BITS[F_STEADY]); }
-    }
+    if has(attrs(st), BIT_EXPENDABLE) { bits &= !(1u64 << ATTR_BITS[F_STEADY]); }
     if bits != 0 { bump(&GRANT_UNITS); }
     bits
 }
 
 // --------------------------------------------------------------------------------------------
-// 4. Mountain Born stub. Entered by the jmp at exe+0x22da610 (rsp 16-aligned there: push rdi +
-// sub 0x40 in the prologue; flags and rax/rcx/rdx/r8-r11 are not live: the next instruction is a
-// comiss and both paths reload them). rdi = the unit.
+// 4. Mountain Born stub. Entered by the jmp at exe+0x22da610. Flags, rax, rcx and rdx are not live
+// there (the next instruction is a comiss; both paths overwrite rax/rcx/rdx before reading them).
+// rdi = the unit. The stub reads the attribute masks itself (0xa57340 refuses bits >= 48).
 // --------------------------------------------------------------------------------------------
 
 extern "C" {
@@ -297,19 +326,21 @@ core::arch::global_asm!(
     "mov rcx, qword ptr [rdi + 0x328]",
     "test rcx, rcx",
     "jz 2f",
-    "add rcx, 0x36f8",
-    "mov edx, 59",
-    "sub rsp, 0x20",
-    "call qword ptr [rip + {has}]",
-    "add rsp, 0x20",
-    "test al, al",
-    "jz 2f",
+    // effective = (has_a | has_b) & !removed at details+0x36f8+0x18/+0x20/+0x28
+    "mov rax, qword ptr [rcx + 0x3710]",
+    "or rax, qword ptr [rcx + 0x3718]",
+    "mov rdx, qword ptr [rcx + 0x3720]",
+    "not rdx",
+    "and rax, rdx",
+    "bt rax, 59",
+    "jnc 2f",
+    "lock inc qword ptr [rip + {cnt}]",
     "jmp qword ptr [rip + {skip}]",
     "2:",
     "movss xmm0, dword ptr [rdi + 0x278]",
     "jmp qword ptr [rip + {back}]",
     on = sym SE_ATTR_MB_ON,
-    has = sym SE_ATTR_HAS,
+    cnt = sym SE_ATTR_MB_SKIPS,
     skip = sym SE_ATTR_MB_SKIP,
     back = sym SE_ATTR_MB_BACK,
 );
@@ -324,7 +355,6 @@ unsafe fn install_mountain(b: usize) -> Result<(), String> {
         None => return Err(format!("exe+{RVA_FATIGUE_SITE:#x} not readable")),
     }
     if bytes_at::<7>(b + RVA_FATIGUE_BACK) != Some(FATIGUE_NEXT) { return Err(format!("exe+{RVA_FATIGUE_BACK:#x} differs")); }
-    SE_ATTR_HAS.store(b + RVA_HAS_ATTR, Ordering::SeqCst);
     SE_ATTR_MB_BACK.store(b + RVA_FATIGUE_BACK, Ordering::SeqCst);
     SE_ATTR_MB_SKIP.store(b + RVA_FATIGUE_SKIP, Ordering::SeqCst);
     let page = alloc_near(site).ok_or("no free page within rel32 reach")?;
@@ -337,6 +367,94 @@ unsafe fn install_mountain(b: usize) -> Result<(), String> {
     let mut patch = [0xe9u8, 0, 0, 0, 0, 0x90, 0x90, 0x90];
     patch[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
     write_code_for("attr_mountain_born", KEYS[F_MOUNTAIN], site, &patch)
+}
+
+// --------------------------------------------------------------------------------------------
+// Expendable (Alex Zhao's, ported): the friends-routing loop at exe+0x238c600 walks nearby friendly
+// units (rbx; its details at +0x3a60) for the morale object rsi (unit at [rsi+0x10], details at
+// +0x328). At exe+0x238c66e (11 bytes: mov rax,[rsi+0x10]; mov rcx,[rax+0x3308]) the unit rbx is
+// about to count; Alex's rule (his FUN_2f8862b10): an Expendable friend does not count, unless the
+// unit itself is Expendable. Skip = jump to exe+0x238c7cd, the loop's "next unit" path.
+// Free there: rax, rcx (both written by the replaced code), rdx (written at +0x238c680), flags.
+// --------------------------------------------------------------------------------------------
+
+const RVA_EXP_SITE: usize = 0x238c66e;
+const EXP_SITE: [u8; 11] = [0x48, 0x8b, 0x46, 0x10, 0x48, 0x8b, 0x88, 0x08, 0x33, 0x00, 0x00];
+const EXP_NEXT: [u8; 7] = [0x48, 0x81, 0xc1, 0x38, 0x0b, 0x00, 0x00];
+const RVA_EXP_BACK: usize = 0x238c679;
+const RVA_EXP_SKIP: usize = 0x238c7cd;
+static SE_ATTR_EXP_ON: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_EXP_BACK: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_EXP_SKIP: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_EXP_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" {
+    fn se_attr_exp_entry();
+}
+core::arch::global_asm!(
+    ".globl se_attr_exp_entry",
+    "se_attr_exp_entry:",
+    "cmp qword ptr [rip + {on}], 0",
+    "je 1f",
+    "mov rax, qword ptr [rbx + 0x3a60]",
+    "test rax, rax",
+    "jz 1f",
+    "mov rcx, qword ptr [rax + 0x3710]",
+    "or rcx, qword ptr [rax + 0x3718]",
+    "mov rdx, qword ptr [rax + 0x3720]",
+    "not rdx",
+    "and rcx, rdx",
+    "bt rcx, 56",
+    "jnc 1f",
+    "mov rax, qword ptr [rsi + 0x10]",
+    "test rax, rax",
+    "jz 2f",
+    "mov rax, qword ptr [rax + 0x328]",
+    "test rax, rax",
+    "jz 2f",
+    "mov rcx, qword ptr [rax + 0x3710]",
+    "or rcx, qword ptr [rax + 0x3718]",
+    "mov rdx, qword ptr [rax + 0x3720]",
+    "not rdx",
+    "and rcx, rdx",
+    "bt rcx, 56",
+    "jc 1f",
+    "2:",
+    "lock inc qword ptr [rip + {cnt}]",
+    "jmp qword ptr [rip + {skip}]",
+    "1:",
+    "mov rax, qword ptr [rsi + 0x10]",
+    "mov rcx, qword ptr [rax + 0x3308]",
+    "jmp qword ptr [rip + {back}]",
+    on = sym SE_ATTR_EXP_ON,
+    cnt = sym SE_ATTR_EXP_SKIPS,
+    skip = sym SE_ATTR_EXP_SKIP,
+    back = sym SE_ATTR_EXP_BACK,
+);
+
+unsafe fn install_expendable(b: usize) -> Result<(), String> {
+    use crate::engineguard::{alloc_near, bytes_at, make_executable, write_code_for};
+    let site = b + RVA_EXP_SITE;
+    match bytes_at::<11>(site) {
+        Some(x) if x == EXP_SITE => {}
+        Some(x) if x[0] == 0xe9 || x[0] == 0xe8 => return Err(format!("exe+{RVA_EXP_SITE:#x} is already patched (Alex Zhao's attribute DLL?)")),
+        Some(x) => return Err(format!("exe+{RVA_EXP_SITE:#x} differs ({:02x?})", x)),
+        None => return Err(format!("exe+{RVA_EXP_SITE:#x} not readable")),
+    }
+    if bytes_at::<7>(b + RVA_EXP_BACK) != Some(EXP_NEXT) { return Err(format!("exe+{RVA_EXP_BACK:#x} differs")); }
+    SE_ATTR_EXP_BACK.store(b + RVA_EXP_BACK, Ordering::SeqCst);
+    SE_ATTR_EXP_SKIP.store(b + RVA_EXP_SKIP, Ordering::SeqCst);
+    let page = alloc_near(site).ok_or("no free page within rel32 reach")?;
+    let mut code = vec![0xff, 0x25, 0, 0, 0, 0]; // jmp [rip+0]
+    code.extend_from_slice(&(se_attr_exp_entry as *const () as u64).to_le_bytes());
+    core::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+    make_executable(page, code.len());
+    let rel = page as i64 - (site as i64 + 5);
+    if rel < i32::MIN as i64 || rel > i32::MAX as i64 { return Err("stub out of rel32 reach".into()); }
+    let mut patch = [0x90u8; 11];
+    patch[0] = 0xe9;
+    patch[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
+    write_code_for("attr_expendable", KEYS[F_EXPENDABLE], site, &patch)
 }
 
 // --------------------------------------------------------------------------------------------
@@ -356,29 +474,43 @@ pub fn install(t: &Table) {
         let _ = STATES.set(states);
         return;
     }
-    // SAFETY: the call bytes and their target are verified first; written with threads frozen.
-    let names = unsafe { install_names(b) };
-    states[N_FEATURES] = match &names {
-        Ok(()) => { NAMES_ON.store(true, Ordering::SeqCst); "installed".into() }
-        Err(e) => format!("inert: {e}"),
-    };
-    log!("attributes: key names: {}", states[N_FEATURES]);
+    // Behaviours first: a key is only remapped (and so only shows in the UI) when its behaviour
+    // is live, so no tooltip promises something that does nothing.
     for f in 0..N_FEATURES {
-        if !cfg[f] { log!("attributes: {}: {}", ATTR_KEYS[f], states[f]); continue; }
-        states[f] = if names.is_err() {
-            "inert: key names not installed".into()
-        } else if f == F_MOUNTAIN {
+        if !cfg[f] { continue; }
+        states[f] = if f == F_MOUNTAIN {
             // SAFETY: site and the next instruction verified first.
-            match unsafe { install_mountain(b) } {
-                Ok(()) => { SE_ATTR_MB_ON.store(1, Ordering::SeqCst); "installed".into() }
-                Err(e) => format!("inert: {e}"),
-            }
+            match unsafe { install_mountain(b) } { Ok(()) => "installed".into(), Err(e) => format!("inert: {e}") }
+        } else if f == F_EXPENDABLE {
+            // SAFETY: site bytes verified first.
+            match unsafe { install_expendable(b) } { Ok(()) => "installed".into(), Err(e) => format!("inert: {e}") }
         } else if crate::battlefix::morale_hooked() {
             "installed (battlefix morale detour)".into()
         } else {
             "inert: battlefix morale_contribution detour not installed".into()
         };
-        if states[f].starts_with("installed") { ON[f].store(true, Ordering::SeqCst); }
+        if states[f].starts_with("installed") { CFG_REMAP[f].store(true, Ordering::SeqCst); }
+    }
+    if CFG_REMAP.iter().any(|c| c.load(Ordering::SeqCst)) {
+        // SAFETY: the call bytes and their target are verified first; written with threads frozen.
+        states[N_FEATURES] = match unsafe { install_names(b) } {
+            Ok(()) => { NAMES_ON.store(true, Ordering::SeqCst); "installed".into() }
+            Err(e) => format!("inert: {e}"),
+        };
+    } else {
+        states[N_FEATURES] = "not installed (no behaviour installed)".into();
+    }
+    log!("attributes: key names: {}", states[N_FEATURES]);
+    let names_on = NAMES_ON.load(Ordering::SeqCst);
+    for f in 0..N_FEATURES {
+        if cfg[f] && !names_on && states[f].starts_with("installed") {
+            states[f] = format!("inert: key names not installed ({})", states[f]);
+        }
+        if cfg[f] && names_on && CFG_REMAP[f].load(Ordering::SeqCst) {
+            ON[f].store(true, Ordering::SeqCst);
+            if f == F_MOUNTAIN { SE_ATTR_MB_ON.store(1, Ordering::SeqCst); }
+            if f == F_EXPENDABLE { SE_ATTR_EXP_ON.store(1, Ordering::SeqCst); }
+        }
         log!("attributes: {}: {}", ATTR_KEYS[f], states[f]);
     }
     let _ = STATES.set(states);
@@ -415,6 +547,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
     let ok = (|| {
         if !NAMES_ON.load(Ordering::Relaxed) { return false; }
         let Some(i) = bit_for_key(key.as_bytes()) else { return false };
+        if !GRANTABLE[i] || !ON[i].load(Ordering::Relaxed) { return false; }
         let Some(filter) = filter else { return false };
         if campaign_is_mp(l) { return false; }
         let mut g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
@@ -467,8 +600,8 @@ fn info() -> String {
     let mut s = format!("names={};", NAMES_ON.load(Ordering::Relaxed) as u8);
     for f in 0..N_FEATURES { s.push_str(&format!("{}={};", ATTR_KEYS[f], ON[f].load(Ordering::Relaxed) as u8)); }
     s.push_str(&format!(
-        "parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={}",
-        c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
+        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={}",
+        c(&SE_ATTR_MB_SKIPS), c(&SE_ATTR_EXP_SKIPS), c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
         GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK),
     ));
     if let Some(st) = STATES.get() {
@@ -499,9 +632,33 @@ mod tests {
     fn keys() {
         assert_eq!(bit_for_key(b"190e_oathbound"), Some(F_OATH));
         assert_eq!(bit_for_key(b"190e_oath"), None);
-        assert!(ATTR_BITS.iter().all(|&b| b > 56 && b < MARK_GRANTS_DONE));
+        assert!(ATTR_BITS.iter().all(|&b| b >= 49 && b < MARK_GRANTS_DONE)); // 49-56 Alex, 57-60 ours
         assert!(has(1u64 << 63, MARK_SE_UNBREAKABLE));
         assert!(parse_filter("") == Some(Filter::All) && parse_filter("retinue") == Some(Filter::Retinue));
         assert!(parse_filter("cav_shk") == Some(Filter::Class("cav_shk".into())) && parse_filter("a b").is_none());
+    }
+    /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
+    /// +0x20, removed-mask at +0x28, struct at details+0x36f8; the asm stubs use the summed offsets.
+    #[test]
+    fn struct_layout() {
+        assert_eq!((MASK_HAS_A, MASK_HAS_B, MASK_REMOVED), (0x18, 0x20, 0x28));
+        assert_eq!(ATTR_STRUCT, 0x36f8);
+        assert_eq!(ATTR_STRUCT + MASK_HAS_A, 0x3710);
+        assert_eq!(ATTR_STRUCT + MASK_HAS_B, 0x3718);
+        assert_eq!(ATTR_STRUCT + MASK_REMOVED, 0x3720);
+        // the stubs hard-code those three offsets
+        let src = include_str!("attributes.rs");
+        assert!(src.contains("[rcx + 0x3710]") && src.contains("[rcx + 0x3718]") && src.contains("[rcx + 0x3720]"));
+        assert!(src.contains("[rax + 0x3710]") && src.contains("[rax + 0x3718]") && src.contains("[rax + 0x3720]"));
+        // effective = (a | b) & !removed
+        assert_eq!(effective(1 << 57, 0, 0), 1 << 57);
+        assert_eq!(effective(0, 1 << 59, 0), 1 << 59);
+        assert_eq!(effective(1 << 40, 1 << 40, 1 << 40), 0);
+        // markers never collide with attribute bits, and bit 48 (unknown) is never ours
+        assert_eq!(MARKERS & ATTR_BITS.iter().fold(0u64, |m, &b| m | (1u64 << b)), 0);
+        assert!(!ATTR_BITS.contains(&BIT_UNKNOWN));
+        assert_eq!(ATTR_BITS[F_EXPENDABLE], 56);
+        assert_eq!(NATIVE_BITS[F_EXPENDABLE], 29);
+        assert!(!GRANTABLE[F_EXPENDABLE]);
     }
 }

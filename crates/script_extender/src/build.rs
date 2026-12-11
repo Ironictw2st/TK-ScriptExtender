@@ -239,7 +239,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "battle_elephant_gate", "battle_shieldwall_hold", "battle_shieldwall_width", "battle_charge_hold",
     "battle_turtle_missile_block", "battle_turtle_flank_immunity", "battle_cantabrian",
     "battle_ranged_melee_targets", "battle_ranged_spread_targets",
-    "attr_steady_ranks", "attr_oathbound", "attr_mountain_born",
+    "attr_steady_ranks", "attr_oathbound", "attr_mountain_born", "attr_expendable",
 ];
 
 /// Campaign-AI nudge switches: install the detours unless the key is "0" (default on; the nudges stay inert at strength 1.0 until the MCT values reach them). In the sync tag.
