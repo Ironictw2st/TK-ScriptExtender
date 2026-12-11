@@ -1,7 +1,8 @@
 //! 190E unit attributes (worker attributes, 10 Dec 2026). Notes and RE:
 //! 190Expanded Beta\Output\Batch1210\Attributes\ (RE_NOTES.md, PORT_PLAN.md).
 //!
-//! The engine keeps a unit's attributes in a struct at `[battle_unit+0x328]+0x36f8`, tested by
+//! The engine keeps a unit's attributes in a struct at `[details]+0x36f8` (details = [unit+0x3a60]
+//! for the morale-side unit object, [entity+0x328] for the fatigue-tick object), tested by
 //! exe 0xa57340(struct, bit): bit < 48 and !(+0x28 & b) and ((+0x18 | +0x20) & b). +0x18 / +0x20 are
 //! "has" masks, +0x28 a "removed" mask; the native test refuses every bit >= 48 (read 11 Dec), so
 //! this module never calls it and reads the masks itself. Writes go to +0x20 only. The DB key -> bit parser (0xb4c940, called at 0xb40ac5) gives any
@@ -197,12 +198,16 @@ pub const MASK_HAS_A: usize = 0x18;
 pub const MASK_HAS_B: usize = 0x20; // the only mask this module writes
 pub const MASK_REMOVED: usize = 0x28;
 
-/// The attribute struct of a battle unit's details, if any. `unit` is the morale object's owner
-/// (+0x10), the battle unit (details at +0x328).
+/// Details pointer offset in the MORALE owner ([morale+0x10], the same object type as the
+/// friends-routing loop's rbx: exe+0x238c610 reads [rbx+0x3a60]+0x36f8). NOT +0x328: that is the
+/// fatigue tick's object (a different type). 11 Dec 3:12 AM crash: [owner+0x328] was garbage.
+pub const MORALE_OWNER_DETAILS: usize = 0x3a60;
+
+/// The attribute struct of the morale owner's details, if the pointer looks sane.
 unsafe fn attr_struct(unit: usize) -> Option<usize> {
-    if unit == 0 { return None; }
-    let det = rq(unit + 0x328);
-    if det == 0 { return None; }
+    if unit < 0x10000 || unit & 7 != 0 { return None; }
+    let det = rq(unit + MORALE_OWNER_DETAILS);
+    if det < 0x10000 || det & 7 != 0 { return None; }
     Some(det + ATTR_STRUCT)
 }
 /// Effective attributes, as 0xa57340 sees them (without its bit < 48 limit).
@@ -257,10 +262,16 @@ const PROBE_ARMIES: usize = 16;
 const PROBE_BYTES: usize = 0x800;
 struct ArmySnap { army: usize, general: usize, units_seen: u32, bytes: Vec<u8> }
 static PROBE: Mutex<Vec<ArmySnap>> = Mutex::new(Vec::new());
+/// (unit, details) pairs seen: if units > distinct details, details is shared per unit type.
+static PROBE_UNITS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 extern "system" { fn IsBadReadPtr(p: *const c_void, n: usize) -> i32; }
 unsafe fn readable(p: usize, n: usize) -> bool { p >= 0x10000 && IsBadReadPtr(p as *const c_void, n) == 0 }
 
 unsafe fn probe_unit(unit: usize) {
+    {
+        let mut u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner());
+        if u.len() < 512 && !u.iter().any(|&(x, _)| x == unit) { u.push((unit, rq(unit + MORALE_OWNER_DETAILS))); }
+    }
     if !readable(unit + 0x80, 8) { return; }
     let army = rq(unit + 0x80);
     if army == 0 { return; }
@@ -277,7 +288,13 @@ unsafe fn probe_unit(unit: usize) {
 unsafe extern "C" fn se_attr_probe(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let g = PROBE.lock().unwrap_or_else(|p| p.into_inner());
-    if (api.type_)(l, 1) != 3 { lua::push_str(l, &format!("armies={}", g.len())); return 1; } // LUA_TNUMBER
+    if (api.type_)(l, 1) != 3 { // LUA_TNUMBER
+        let u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut d: Vec<usize> = u.iter().map(|&(_, d)| d).collect();
+        d.sort_unstable(); d.dedup();
+        lua::push_str(l, &format!("armies={};units={};distinct_details={}", g.len(), u.len(), d.len()));
+        return 1;
+    }
     let cqi = (api.tointeger)(l, 1) as u32;
     let mut out = String::new();
     for a in g.iter() {
@@ -371,8 +388,8 @@ unsafe fn install_mountain(b: usize) -> Result<(), String> {
 
 // --------------------------------------------------------------------------------------------
 // Expendable (Alex Zhao's, ported): the friends-routing loop at exe+0x238c600 walks nearby friendly
-// units (rbx; its details at +0x3a60) for the morale object rsi (unit at [rsi+0x10], details at
-// +0x328). At exe+0x238c66e (11 bytes: mov rax,[rsi+0x10]; mov rcx,[rax+0x3308]) the unit rbx is
+// units (rbx; its details at +0x3a60) for the morale object rsi (unit at [rsi+0x10], details also
+// at +0x3a60: same object type). At exe+0x238c66e (11 bytes: mov rax,[rsi+0x10]; mov rcx,[rax+0x3308]) the unit rbx is
 // about to count; Alex's rule (his FUN_2f8862b10): an Expendable friend does not count, unless the
 // unit itself is Expendable. Skip = jump to exe+0x238c7cd, the loop's "next unit" path.
 // Free there: rax, rcx (both written by the replaced code), rdx (written at +0x238c680), flags.
@@ -409,7 +426,7 @@ core::arch::global_asm!(
     "mov rax, qword ptr [rsi + 0x10]",
     "test rax, rax",
     "jz 2f",
-    "mov rax, qword ptr [rax + 0x328]",
+    "mov rax, qword ptr [rax + 0x3a60]",
     "test rax, rax",
     "jz 2f",
     "mov rcx, qword ptr [rax + 0x3710]",
@@ -591,6 +608,7 @@ unsafe extern "C" fn se_attr_force_clear(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     GRANTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     PROBE.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     (api.pushboolean)(l, 1);
     1
 }
@@ -643,6 +661,8 @@ mod tests {
     fn struct_layout() {
         assert_eq!((MASK_HAS_A, MASK_HAS_B, MASK_REMOVED), (0x18, 0x20, 0x28));
         assert_eq!(ATTR_STRUCT, 0x36f8);
+        assert_eq!(MORALE_OWNER_DETAILS, 0x3a60);
+        assert!(!include_str!("attributes.rs").contains(concat!("[rax + 0x", "328]")), "morale-side asm must use +0x3a60");
         assert_eq!(ATTR_STRUCT + MASK_HAS_A, 0x3710);
         assert_eq!(ATTR_STRUCT + MASK_HAS_B, 0x3718);
         assert_eq!(ATTR_STRUCT + MASK_REMOVED, 0x3720);
