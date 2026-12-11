@@ -164,6 +164,16 @@ unsafe fn diag_dump(alliance: usize, n: u64) {
             l += &format!(" {i}:{:?}/{:?}", rd(e + 0x5c).map(|x| x as i32), rd(e + 0x60).map(|x| x as i32));
         }
         crate::log!("{l}");
+        if n % (DIAG_EVERY * 10) == 0 {
+            let mut k = String::from("victory diag: loc types");
+            for i in 0..cnt.min(40) {
+                let Some(e) = rq(p + i * 8) else { break };
+                let key = rq(e + 0xa8).and_then(|r| rec_key(r)).unwrap_or_default();
+                let fl = crate::engineguard::bytes_at::<16>(e + 0x50).map(|x| format!("{:02x?}", x)).unwrap_or_default();
+                k += &format!(" | {i}:{key} {fl}");
+            }
+            crate::log!("{k}");
+        }
         // type records (+0xa8) of the first two: qwords, and any pointed-to text (utf8 / utf16 guess)
         if n % (DIAG_EVERY * 10) == 0 {
             for i in 0..cnt.min(2) {
@@ -279,6 +289,36 @@ pub fn scaled_tickets(start: u32, t: &HoldTimer) -> u32 {
     ((start as u64 * left).div_ceil(t.need_ms as u64)) as u32
 }
 
+
+/// cfg victory_points_bar (default 1 while testing): show the engine's own victory bar by giving the town point the
+/// "victory" capture-point type record (found next to its own record in the DB table, same row size).
+pub fn bar_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| crate::build::config_value("victory_points_bar").as_deref() != Some("0"))
+}
+
+const REC_STRIDE: usize = 0x140; // capture_point_types record size (capture_point -> tower rows 0x140 apart)
+
+unsafe fn rec_key(rec: usize) -> Option<String> {
+    let raw = crate::engineguard::bytes_at::<16>(rec + 8)?;
+    short_key(&raw).map(str::to_string)
+}
+
+unsafe fn make_victory_type(loc: usize) {
+    let Some(own) = rq(loc + 0xa8) else { return };
+    for k in -24i64..=24 {
+        let r = (own as i64 + k * REC_STRIDE as i64) as usize;
+        // same record layout: same first qword (record vtable) as our own record
+        if rq(r) != rq(own) { continue; }
+        if rec_key(r).as_deref() == Some("victory") {
+            if crate::engineguard::bytes_at::<8>(loc + 0xa8).is_some() { core::ptr::write_volatile((loc + 0xa8) as *mut usize, r); }
+            log!("victory: town point {loc:#x} type capture_point -> victory (record {r:#x}, row {k:+})");
+            return;
+        }
+    }
+    log!("victory: no 'victory' capture_point_types record found near {own:#x}; bar stays hidden");
+}
+
 unsafe fn town_point(b: usize) -> Option<usize> {
     let cnt = (rq(b + 0x1b10)? >> 32) as usize;
     let arr = rq(b + 0x1b18)?;
@@ -308,6 +348,7 @@ unsafe fn vp_tick(alliance: usize) {
         let attacker = if defender == 1 { 0 } else { 1 };
         let start = rq(b + 0x150).and_then(|arr| rq(arr + defender.max(0) as usize * 8)).and_then(|a| rd(a + 0xb4)).unwrap_or(0);
         let active = pending && loc.is_some() && (0..=1).contains(&defender) && start > 0;
+        if active && bar_enabled() { if let Some(l) = loc { make_victory_type(l); } }
         log!("victory: battle {b:#x} active={active} (unwalled setup={pending}, town point={:?}, defender={defender}, tickets={start})", loc.map(|l| l as *const u8));
         *g = Some(Live { b, active, loc: loc.unwrap_or(0), attacker, defender, orig_tw, start_tickets: start,
             last_ms: clock_ms(b).unwrap_or(0), last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });

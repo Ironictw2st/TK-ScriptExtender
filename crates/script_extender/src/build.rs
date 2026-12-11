@@ -228,7 +228,7 @@ pub fn sync_tag() -> String {
 pub const KNOWN_KEYS: &[&str] = &[
     "build_number", "build_number_short", "build_modified", "creator_cosmetics", "creator_skill_trees",
     "autoresolve_hooks", "horde_income", "horde_income_category", "ai_recruit_hook", "followup_hooks",
-    "marriage_inlaws", "marriage_blood_generations", "victory_points", "victory_points_diag",
+    "marriage_inlaws", "marriage_blood_generations", "victory_points", "victory_points_diag", "victory_points_bar",
     "ui_recruit_cache_ms", "ai_recruit_cache", "recruit_perm_cache", "file_probe_cache_ms",
     "diag_diplomacy", "diag_crash", "save_chunking", "duel_power_hook", "prebattle_single_delegate", "postbattle_single_continue",
     "naval_to_land", "followup_respond_hook", "ceo_ui_refresh", "audio", "ui_dev_loader", "dev_cv_eval", "dev_complete_tech", "engine_crash_guards",
