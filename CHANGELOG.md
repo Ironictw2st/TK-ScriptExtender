@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.50.0-beta.2 (11 Dec 2026; pre-release = 0.49.2 + victory points + reinforcement timing + effect gating + captain slot + captain upgrades + attributes)
+
+Victory points, reinforcement timing and effect gating were tested in game on 10-11 Dec (final smoke, DLL md5 69acbc42).
+The captain slot, captain upgrades and attributes were tested by their owners on 11 Dec; the full combined test runs on this build. Game build 1.7.2.0 (Steam and Epic). Multiplayer players
+must use the same version and the same settings: the new switches are part of the MP sync tag.
+
+### Victory points for unwalled settlements (cfg `victory_points`, default on; 0 = vanilla)
+
+- A siege of a settlement without walls now has a victory point: the town point gets the engine's own victory flag, so the
+  normal victory bar shows on the HUD.
+- The attacker wins by holding the point for 5 minutes of battle time. The defender's ticket bar is the countdown.
+- A contested point pauses the countdown; losing the point resets it.
+- Walled sieges and field battles are unchanged. At the battle time limit the vanilla result stands (the holder does not
+  win at the time limit).
+
+### Reinforcement timing and entry point (cfg `battle_reinforcement_drag`, default on; 0 = no hooks)
+
+- New natives that let a mod set when and where reinforcements arrive: move an army's entry point and set its delay
+  (`se_reinf_plan`), and scale the ambush delay by per-force modifiers (`se_reinf_set_force_mods`). Read-only probe
+  `se_reinf_queues`. The battle-safe natives are also registered in battle scripts.
+- Passive unless a script calls them. Single player only (190E never calls them in MP).
+- 190 Expanded uses them for its reinforcement timers: 30 s plus a delay for dragging the entry point, the engine's own
+  delay for ambushes, the fastest arrival for armies that share an entry, and a 100 m margin from the map corner.
+
+### Captain slot (cfg `captain_retinue`; only for factions a mod gates in)
+
+- `se_captain_gate_set(faction keys)`: armies of the listed factions can hold a 4th retinue group, and that 4th group can
+  only be a captain (mercenary) retinue: 3 generals + 1 captain, 28 units. A 4th general is refused on every add path.
+- The AI's own army planner sees the raised cap for gated factions, so the AI fills the slot by its own decisions.
+- Fix: no crash when a general dies while an army with 4 groups is selected (army panel).
+- Single player only: the gate is refused in MP.
+
+### Captain upgrades
+
+- `se_slot_set_unit` / `se.modify.slot_unit`: swaps the unit in a captain retinue's slot in place, so a captain can move
+  up a tier and keep its retinue (and every bundle on it).
+
+### Unit attributes (battle)
+
+- Mods can give units new attributes through unit_attributes data:
+  - **Steady Ranks** (on): no morale loss from routing allies.
+  - **Expendable** (on, ported from Alex Zhao's mod with permission): its rout doesn't shake nearby friends.
+  - **Oathbound** and **Mountain Born**: OFF by default (not working yet); `attr_oathbound=1` / `attr_mountain_born=1`
+    are for testing only.
+- Each has its own switch (`attr_*=0` turns it off).
+- `se_attr_ready` stays false in this build: army-wide grants don't apply in battle yet. Mods should keep gating on it.
+
+### For modders: effect gating
+
+- `se_ceo_fx_add` takes a drop list, so a CEO can remove or replace effects (vanilla allow-list of 16 keys).
+- `effect_bundle_swap` swaps an effect bundle for an SE-only version. Mods can show SE-only effects only when the SE is
+  loaded (docs/SCRIPTING.md).
+
 ## 0.49.2 (29 Nov 2026; = 0.49.1 + creator node-icon fix)
 
 Tested in game on 29 Nov (190E creator test builds with the test DLL 4fe26f76, the same code).
