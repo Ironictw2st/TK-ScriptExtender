@@ -257,10 +257,16 @@ const PROBE_ARMIES: usize = 16;
 const PROBE_BYTES: usize = 0x800;
 struct ArmySnap { army: usize, general: usize, units_seen: u32, bytes: Vec<u8> }
 static PROBE: Mutex<Vec<ArmySnap>> = Mutex::new(Vec::new());
+/// (unit, details) pairs seen: if units > distinct details, details is shared per unit type.
+static PROBE_UNITS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 extern "system" { fn IsBadReadPtr(p: *const c_void, n: usize) -> i32; }
 unsafe fn readable(p: usize, n: usize) -> bool { p >= 0x10000 && IsBadReadPtr(p as *const c_void, n) == 0 }
 
 unsafe fn probe_unit(unit: usize) {
+    {
+        let mut u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner());
+        if u.len() < 512 && !u.iter().any(|&(x, _)| x == unit) { u.push((unit, rq(unit + 0x328))); }
+    }
     if !readable(unit + 0x80, 8) { return; }
     let army = rq(unit + 0x80);
     if army == 0 { return; }
@@ -277,7 +283,13 @@ unsafe fn probe_unit(unit: usize) {
 unsafe extern "C" fn se_attr_probe(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let g = PROBE.lock().unwrap_or_else(|p| p.into_inner());
-    if (api.type_)(l, 1) != 3 { lua::push_str(l, &format!("armies={}", g.len())); return 1; } // LUA_TNUMBER
+    if (api.type_)(l, 1) != 3 { // LUA_TNUMBER
+        let u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut d: Vec<usize> = u.iter().map(|&(_, d)| d).collect();
+        d.sort_unstable(); d.dedup();
+        lua::push_str(l, &format!("armies={};units={};distinct_details={}", g.len(), u.len(), d.len()));
+        return 1;
+    }
     let cqi = (api.tointeger)(l, 1) as u32;
     let mut out = String::new();
     for a in g.iter() {
@@ -591,6 +603,7 @@ unsafe extern "C" fn se_attr_force_clear(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     GRANTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     PROBE.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     (api.pushboolean)(l, 1);
     1
 }
