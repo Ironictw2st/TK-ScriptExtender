@@ -85,9 +85,16 @@ const GRANT_CAP: usize = 256;
 const BIT_EXPENDABLE: u32 = 56; // Alex Zhao's Expendable (his remap): no Steady Ranks grant on top
 
 static CFG: OnceLock<[bool; N_FEATURES]> = OnceLock::new();
+/// Default per feature when the cfg has no line for it. Gameplay proof battle, 11 Dec 6:25 PM:
+/// Steady Ranks and Expendable PASS. Oathbound (never clears when its retinue general dies: no
+/// kinds 22-24 reach that retinue) and Mountain Born (the hooked gradient field read 0.0 on every
+/// tick, also up a 0.18 slope: no effect) are OFF until fixed; cfg `=1` still turns them on for tests.
+const DEFAULT_ON: [bool; N_FEATURES] = [true, false, false, true];
 /// The cfg value of every feature, read once (install and the sync tag agree for the session).
 pub fn cfg_enabled() -> [bool; N_FEATURES] {
-    *CFG.get_or_init(|| core::array::from_fn(|i| crate::build::hook_enabled(KEYS[i])))
+    *CFG.get_or_init(|| core::array::from_fn(|i| {
+        if DEFAULT_ON[i] { crate::build::hook_enabled(KEYS[i]) } else { crate::build::config_value(KEYS[i]).as_deref() == Some("1") }
+    }))
 }
 /// battlefix asks this before installing its morale_contribution detour.
 pub fn wants_morale() -> bool {
@@ -980,6 +987,9 @@ mod tests {
         assert!(has(1u64 << 63, MARK_SE_UNBREAKABLE));
         assert!(parse_filter("") == Some(Filter::All) && parse_filter("retinue") == Some(Filter::Retinue));
         assert!(parse_filter("cav_shk") == Some(Filter::Class("cav_shk".into())) && parse_filter("a b").is_none());
+        // 11 Dec proof battle: only Steady Ranks and Expendable ship on by default
+        assert_eq!(DEFAULT_ON, [true, false, false, true]);
+        assert_eq!(MARK_BITS, [49, 50, 51]);
     }
     /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
     /// +0x20, removed-mask at +0x28, struct at details+0x36f8; the asm stubs use the summed offsets.
