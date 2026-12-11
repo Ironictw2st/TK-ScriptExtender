@@ -71,7 +71,109 @@ unsafe fn install_h1(b: usize) -> Result<(), String> {
     write_code_for("victory_points_h1", KEY, site, &patch)
 }
 
+// --------------------------------------------------------------------------------------------
+// DIAG (test only, cfg victory_points_diag=1): the battle tick calls the per-alliance ticket drain
+// FUN_14202a4c0(alliance) at exe+0x2181b2a. The wrapper runs it, then every DIAG_EVERY calls logs
+// read-only: battle B = [[alliance+8]+0x400]+0x150 (state +0x28, alliances +0x150/+0x14c, manager
+// +0x1ad0.., victory slot +0x1ae8, counts ptr +0x1b08), timer [B+0x10] +0xdc/+0xe0, tickets +0xb4.
+// --------------------------------------------------------------------------------------------
+
+const DRAIN_ANCHOR_RVA: usize = 0x2181b1e;
+const DRAIN_ANCHOR: [u8; 24] = [
+    0x48, 0x8d, 0x1c, 0xfe, 0x48, 0x3b, 0xf3, 0x74, 0x1e, 0x48, 0x8b, 0x0e, 0xe8, 0x91, 0x89, 0xea, 0xff, 0x48, 0x83, 0xc6,
+    0x08, 0x48, 0x3b, 0xf3,
+];
+const DRAIN_SITE_RVA: usize = 0x2181b2a;
+const DRAIN_RVA: usize = 0x202a4c0;
+const DIAG_EVERY: u64 = 200;
+static ORIG_DRAIN: AtomicUsize = AtomicUsize::new(0);
+static DRAIN_CALLS: AtomicU64 = AtomicU64::new(0);
+static BASE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn diag_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| crate::build::config_value("victory_points_diag").as_deref() == Some("1"))
+}
+
+unsafe fn rq(p: usize) -> Option<usize> { crate::engineguard::bytes_at::<8>(p).map(usize::from_le_bytes) }
+unsafe fn rd(p: usize) -> Option<u32> { crate::engineguard::bytes_at::<4>(p).map(u32::from_le_bytes) }
+
+/// "rva" for a pointer into the exe image, else the raw value
+fn rel(v: usize) -> String {
+    let b = BASE.load(Ordering::Relaxed);
+    if v >= b && v < b + 0x600_0000 { format!("exe+{:#x}", v - b) } else { format!("{v:#x}") }
+}
+
+unsafe fn diag_dump(alliance: usize) {
+    let Some(b) = rq(alliance + 8).and_then(|x| rq(x + 0x400)).and_then(|x| rq(x + 0x150)) else { return };
+    let n_all = rd(b + 0x14c).unwrap_or(0);
+    let mut s = format!("victory diag: B={b:#x} state={:?} alliances={n_all}", rd(b + 0x28));
+    if let Some(t) = rq(b + 0x10) {
+        s += &format!(" timer[+0xdc]={:?} timeout_winner={:?}",
+            rd(t + 0xdc).map(f32::from_bits), rd(t + 0xe0).map(|v| v as i32));
+    }
+    if let Some(arr) = rq(b + 0x150) {
+        for i in 0..n_all.min(4) as usize {
+            if let Some(a) = rq(arr + i * 8) {
+                s += &format!(" | A{i}={a:#x} idx={:?} tickets={:?}", rd(a + 0x28), rd(a + 0xb4));
+            }
+        }
+    }
+    if let Some(c) = rq(b + 0x1b08) { s += &format!(" | vp_counts={:?},{:?}", rd(c), rd(c + 4)); }
+    crate::log!("{s}");
+    // capture-location manager B+0x1ad0: raw qwords, and for pointer fields the first qword (vtable?)
+    let mut m = String::from("victory diag: mgr");
+    for off in (0x1ad0..0x1b40usize).step_by(8) {
+        let Some(v) = rq(b + off) else { continue };
+        m += &format!(" +{off:#x}={}", rel(v));
+        if v > 0x10000 && v < 0x7fff_ffff_ffff {
+            if let Some(f) = rq(v) { m += &format!("(->{})", rel(f)); }
+        }
+    }
+    crate::log!("{m}");
+    // victory slot: the location's own fields (holder +0x5c/+0x60, type record +0xa8)
+    if let Some(v) = rq(b + 0x1ae8).filter(|&v| v != 0) {
+        crate::log!("victory diag: vslot={v:#x} vt={} +0x5c={:?} +0x60={:?} +0xa8={}",
+            rel(rq(v).unwrap_or(0)), rd(v + 0x5c).map(|x| x as i32), rd(v + 0x60).map(|x| x as i32), rel(rq(v + 0xa8).unwrap_or(0)));
+    }
+}
+
+unsafe extern "C" fn drain_wrap(alliance: P) {
+    let orig: unsafe extern "C" fn(P) = core::mem::transmute(ORIG_DRAIN.load(Ordering::Relaxed));
+    orig(alliance);
+    let n = DRAIN_CALLS.fetch_add(1, Ordering::Relaxed);
+    if n % DIAG_EVERY == 0 && !alliance.is_null() { diag_dump(alliance as usize); }
+}
+
+unsafe fn install_diag(b: usize) -> Result<(), String> {
+    use crate::engineguard::{alloc_near, bytes_at, make_executable, write_code_for};
+    match bytes_at::<24>(b + DRAIN_ANCHOR_RVA) {
+        Some(x) if x == DRAIN_ANCHOR => {}
+        Some(x) => return Err(format!("anchor bytes at exe+{DRAIN_ANCHOR_RVA:#x} differ ({:02x?})", &x[..])),
+        None => return Err(format!("exe+{DRAIN_ANCHOR_RVA:#x} not readable")),
+    }
+    let site = b + DRAIN_SITE_RVA;
+    ORIG_DRAIN.store(b + DRAIN_RVA, Ordering::Relaxed);
+    let page = alloc_near(site).ok_or("no free page within rel32 reach")?;
+    let mut code = vec![0x48, 0xb8];
+    code.extend_from_slice(&(drain_wrap as *const () as u64).to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]);
+    core::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+    make_executable(page, code.len());
+    let rel = page as i64 - (site as i64 + 5);
+    if rel < i32::MIN as i64 || rel > i32::MAX as i64 { return Err("stub out of rel32 reach".into()); }
+    let mut patch = [0xe8u8, 0, 0, 0, 0];
+    patch[1..].copy_from_slice(&(rel as i32).to_le_bytes());
+    write_code_for("victory_points_diag", "victory_points_diag", site, &patch)
+}
+
 pub fn install(t: &crate::addrs::Table) {
+    BASE.store(t.base(), Ordering::Relaxed);
+    if diag_enabled() {
+        // SAFETY: anchor verified first; written with the other threads frozen.
+        let d = match unsafe { install_diag(t.base()) } { Ok(()) => "installed".to_string(), Err(e) => format!("inert: {e}") };
+        log!("victory points diag: {d}");
+    }
     let state = if !cfg_enabled() {
         format!("off ({KEY} is not 1)")
     } else {
@@ -91,9 +193,70 @@ pub fn info() -> String {
         CALLS.load(Ordering::Relaxed), FORCED.load(Ordering::Relaxed))
 }
 
+// --------------------------------------------------------------------------------------------
+// H2 hold timer: pure logic on battle time (fed from the tick hook; no wall clock, so MP lockstep).
+// --------------------------------------------------------------------------------------------
+
+/// Who holds the town point this tick.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Holder { Nobody, Attacker, Defender, Contested }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict { Running, AttackerWins }
+
+/// Continuous-hold countdown. `need_ms` = hold time to win (300 000 = 5 min).
+#[derive(Clone, Copy, Debug)]
+pub struct HoldTimer { pub need_ms: u32, pub held_ms: u32 }
+
+impl HoldTimer {
+    pub const fn new(need_ms: u32) -> Self { Self { need_ms, held_ms: 0 } }
+    /// One battle step of `dt_ms`. Only an uncontested attacker hold counts; anything else resets.
+    pub fn step(&mut self, holder: Holder, dt_ms: u32) -> Verdict {
+        if holder == Holder::Attacker {
+            self.held_ms = self.held_ms.saturating_add(dt_ms).min(self.need_ms);
+        } else {
+            self.held_ms = 0;
+        }
+        if self.held_ms >= self.need_ms { Verdict::AttackerWins } else { Verdict::Running }
+    }
+    /// Defender ticket value shown as the countdown: whole seconds left (rounded up), 0 = attacker won.
+    pub fn tickets_left(&self) -> u32 { (self.need_ms - self.held_ms).div_ceil(1000) }
+}
+
+/// H3 at timeout: who wins. None = keep the vanilla rule (defender wins on timeout).
+pub fn timeout_winner(holder: Holder) -> Option<Holder> {
+    match holder { Holder::Attacker => Some(Holder::Attacker), Holder::Defender => Some(Holder::Defender), _ => None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hold_counts_and_wins_at_300s() {
+        let mut t = HoldTimer::new(300_000);
+        assert_eq!(t.tickets_left(), 300);
+        for _ in 0..2999 { assert_eq!(t.step(Holder::Attacker, 100), Verdict::Running); }
+        assert_eq!(t.tickets_left(), 1);
+        assert_eq!(t.step(Holder::Attacker, 100), Verdict::AttackerWins);
+        assert_eq!(t.tickets_left(), 0);
+    }
+    #[test]
+    fn loss_or_contest_resets() {
+        for h in [Holder::Nobody, Holder::Defender, Holder::Contested] {
+            let mut t = HoldTimer::new(300_000);
+            for _ in 0..1000 { t.step(Holder::Attacker, 100); }
+            assert_eq!(t.tickets_left(), 200);
+            t.step(h, 100);
+            assert_eq!(t.tickets_left(), 300, "{h:?} must reset");
+        }
+    }
+    #[test]
+    fn timeout_rule() {
+        assert_eq!(timeout_winner(Holder::Attacker), Some(Holder::Attacker));
+        assert_eq!(timeout_winner(Holder::Defender), Some(Holder::Defender));
+        assert_eq!(timeout_winner(Holder::Nobody), None);
+        assert_eq!(timeout_winner(Holder::Contested), None);
+    }
     #[test]
     fn anchor_covers_site() {
         assert_eq!(SITE_RVA - ANCHOR_RVA, 12);
@@ -101,5 +264,11 @@ mod tests {
         // rel32 of the original call targets FUN_141b22f10
         let rel = i32::from_le_bytes([ANCHOR[13], ANCHOR[14], ANCHOR[15], ANCHOR[16]]) as i64;
         assert_eq!((SITE_RVA as i64 + 5 + rel) as usize, WALLED_RVA);
+    }
+    #[test]
+    fn drain_anchor_covers_site() {
+        assert_eq!(DRAIN_SITE_RVA - DRAIN_ANCHOR_RVA, 12);
+        let rel = i32::from_le_bytes([DRAIN_ANCHOR[13], DRAIN_ANCHOR[14], DRAIN_ANCHOR[15], DRAIN_ANCHOR[16]]) as i64;
+        assert_eq!((DRAIN_SITE_RVA as i64 + 5 + rel) as usize, DRAIN_RVA);
     }
 }
