@@ -18,7 +18,8 @@
 //! 2. **Steady Ranks** (cfg `attr_steady_ranks`, bit 57): negative morale of kind 42
 //!    (friends routing) is ignored. Rides on battlefix's D5 morale_contribution detour.
 //! 3. **Oathbound** (cfg `attr_oathbound`, bit 58): while the general lives the unit gets the
-//!    engine's own unbreakable (bit 40). Set on the first "general alive" contribution (kind 4);
+//!    engine's own unbreakable (bit 40). Set on the unit's first morale contribution when its army
+//!    has a general unit ([[unit+0x80]+0x240] != 0; kind 4 "general alive" is config-gated off in 190E);
 //!    on "general died / fled" (kinds 22-24) the unit is marked and the bit is cleared again if
 //!    this module set it. Same morale detour.
 //! 4. **Mountain Born** (cfg `attr_mountain_born`, bit 59): the fatigue tick (0x22da460) skips the
@@ -84,9 +85,16 @@ const GRANT_CAP: usize = 256;
 const BIT_EXPENDABLE: u32 = 56; // Alex Zhao's Expendable (his remap): no Steady Ranks grant on top
 
 static CFG: OnceLock<[bool; N_FEATURES]> = OnceLock::new();
+/// Default per feature when the cfg has no line for it. Gameplay proof battle, 11 Dec 6:25 PM:
+/// Steady Ranks and Expendable PASS. Oathbound (never clears when its retinue general dies: no
+/// kinds 22-24 reach that retinue) and Mountain Born (the hooked gradient field read 0.0 on every
+/// tick, also up a 0.18 slope: no effect) are OFF until fixed; cfg `=1` still turns them on for tests.
+const DEFAULT_ON: [bool; N_FEATURES] = [true, false, false, true];
 /// The cfg value of every feature, read once (install and the sync tag agree for the session).
 pub fn cfg_enabled() -> [bool; N_FEATURES] {
-    *CFG.get_or_init(|| core::array::from_fn(|i| crate::build::hook_enabled(KEYS[i])))
+    *CFG.get_or_init(|| core::array::from_fn(|i| {
+        if DEFAULT_ON[i] { crate::build::hook_enabled(KEYS[i]) } else { crate::build::config_value(KEYS[i]).as_deref() == Some("1") }
+    }))
 }
 /// battlefix asks this before installing its morale_contribution detour.
 pub fn wants_morale() -> bool {
@@ -107,6 +115,23 @@ static SE_ATTR_MB_ON: AtomicUsize = AtomicUsize::new(0);
 static SE_ATTR_MB_BACK: AtomicUsize = AtomicUsize::new(0);
 static SE_ATTR_MB_SKIP: AtomicUsize = AtomicUsize::new(0);
 static SE_ATTR_MB_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Skip samples (details pointers), written by the asm stubs: ring[(idx++) & 63].
+const RING: usize = 64;
+static SE_ATTR_MB_RING_IDX: AtomicU64 = AtomicU64::new(0);
+static SE_ATTR_MB_RING: [AtomicUsize; RING] = [const { AtomicUsize::new(0) }; RING];
+static SE_ATTR_EXP_RING_IDX: AtomicU64 = AtomicU64::new(0);
+static SE_ATTR_EXP_RING: [AtomicUsize; RING] = [const { AtomicUsize::new(0) }; RING];
+/// Fatigue test ledger (armed only, se_attr_probe_arm): every unit that reaches the gradient block
+/// of the fatigue tick writes { entity, details, gradient f32 bits | esi << 32, 0 } (32 bytes).
+/// esi = the tick's fatigue amount before the gradient multiplier. 131072 records.
+const FT_RING: usize = 1 << 17;
+static SE_ATTR_FT_ARMED: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_FT_IDX: AtomicU64 = AtomicU64::new(0);
+static SE_ATTR_FT_RING: [AtomicU64; FT_RING * 4] = [const { AtomicU64::new(0) }; FT_RING * 4];
+/// Test-only marker keys (never in shipped data): they get spare bits 49-51 so a test battle can
+/// tell its control units apart. No code reads these bits.
+const MARK_KEYS: [&str; 3] = ["190e_test_mark_a", "190e_test_mark_b", "190e_test_mark_c"];
+const MARK_BITS: [u32; 3] = [49, 50, 51];
 
 macro_rules! counters {
     ($($name:ident),*) => { $(static $name: AtomicU64 = AtomicU64::new(0);)* };
@@ -155,7 +180,14 @@ unsafe extern "C" fn parse_wrap(rec: P, row: P, a3: P, a4: P) -> P {
     let len: unsafe extern "C" fn(P) -> u32 = core::mem::transmute(STR_LEN.load(Ordering::Relaxed));
     let (p, n) = (ptr(s), len(s) as usize);
     if p.is_null() || n == 0 || n > 64 { return r; }
-    if let Some(i) = bit_for_key(core::slice::from_raw_parts(p, n)) {
+    let key = core::slice::from_raw_parts(p, n);
+    if got == BIT_UNKNOWN {
+        if let Some(i) = MARK_KEYS.iter().position(|k| k.as_bytes() == key) {
+            core::ptr::write_unaligned(bit_p, MARK_BITS[i]);
+            return r;
+        }
+    }
+    if let Some(i) = bit_for_key(key) {
         if got != NATIVE_BITS[i] || !CFG_REMAP[i].load(Ordering::Relaxed) { return r; }
         core::ptr::write_unaligned(bit_p, ATTR_BITS[i]);
         bump(&REMAPPED);
@@ -226,11 +258,58 @@ fn has(m: u64, bit: u32) -> bool { (m >> bit) & 1 != 0 }
 pub unsafe fn morale_filter(unit: usize, kind: u32, value: i32) -> Option<usize> {
     if !NAMES_ON.load(Ordering::Relaxed) { return None; }
     let st = attr_struct(unit)?;
+    let r = morale_filter_inner(unit, st, kind, value);
+    if PROBE_ARMED.load(Ordering::Relaxed) { ledger_note(unit, st, kind, value, r.is_some()); }
+    r
+}
+
+// ---- morale test ledger (armed only): per unit, every contribution kind the detour saw ----
+const LEDGER_UNITS: usize = 96;
+const LEDGER_KINDS: usize = 64;
+#[derive(Clone)]
+struct Led {
+    unit: usize, det: usize, mask0: u64, mask: u64,
+    n: [u32; LEDGER_KINDS], sum: [i64; LEDGER_KINDS], min: [i32; LEDGER_KINDS],
+    drop_n: u32, drop_sum: i64,
+}
+static LEDGER: Mutex<Vec<Led>> = Mutex::new(Vec::new());
+
+unsafe fn ledger_note(unit: usize, st: usize, kind: u32, value: i32, dropped: bool) {
+    let mask = attrs(st) | (core::ptr::read_unaligned(cell_b(st)) & (MARKERS | (1u64 << BIT_UNBREAKABLE)));
+    let mut g = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+    let i = match g.iter().position(|e| e.unit == unit) {
+        Some(i) => i,
+        None => {
+            if g.len() >= LEDGER_UNITS { return; }
+            g.push(Led { unit, det: rq(unit + MORALE_OWNER_DETAILS), mask0: mask, mask, n: [0; LEDGER_KINDS], sum: [0; LEDGER_KINDS],
+                         min: [0; LEDGER_KINDS], drop_n: 0, drop_sum: 0 });
+            g.len() - 1
+        }
+    };
+    let e = &mut g[i];
+    let k = (kind as usize).min(LEDGER_KINDS - 1);
+    e.n[k] = e.n[k].saturating_add(1);
+    e.sum[k] += value as i64;
+    e.min[k] = e.min[k].min(value);
+    e.mask = mask;
+    if dropped { e.drop_n += 1; e.drop_sum += value as i64; }
+}
+
+unsafe fn morale_filter_inner(unit: usize, st: usize, kind: u32, value: i32) -> Option<usize> {
     let cell = cell_b(st);
     if !has(core::ptr::read_unaligned(cell), MARK_GRANTS_DONE) {
-        probe_unit(unit); // once per unit (the marker below)
+        probe_unit(unit, attrs(st)); // once per unit (the marker below); mask before any grant
         let add = apply_grants(unit, st) | (1u64 << MARK_GRANTS_DONE);
         core::ptr::write_unaligned(cell, core::ptr::read_unaligned(cell) | add);
+        // Oathbound start: kind 4 never comes in 190E (exe 0x238b626: only sent when the morale
+        // config int at +0x2cb8 > 0), so set it on first sight when the army has a general unit.
+        let m0 = attrs(st) | (core::ptr::read_unaligned(cell) & MARKERS);
+        if ON[F_OATH].load(Ordering::Relaxed) && has(m0, ATTR_BITS[F_OATH]) && !has(m0, MARK_GENERAL_LOST)
+            && !has(m0, BIT_UNBREAKABLE) && army_has_general(unit) {
+            let b = core::ptr::read_unaligned(cell);
+            core::ptr::write_unaligned(cell, b | (1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
+            bump(&OATH_SET);
+        }
     }
     let m = attrs(st) | (core::ptr::read_unaligned(cell) & MARKERS); // markers are ours, never "removed"
     if ON[F_STEADY].load(Ordering::Relaxed) && kind == MORALE_FRIENDS_ROUTING && value < 0 && has(m, ATTR_BITS[F_STEADY]) {
@@ -260,17 +339,45 @@ pub unsafe fn morale_filter(unit: usize, kind: u32, value: i32) -> Option<usize>
 // battle find which army field holds the campaign force cqi (se_attr_probe(cqi)).
 const PROBE_ARMIES: usize = 16;
 const PROBE_BYTES: usize = 0x800;
-struct ArmySnap { army: usize, general: usize, units_seen: u32, bytes: Vec<u8> }
+/// `deref[i]` = the first DEREF_BYTES at the pointer stored in army qword i (empty if unreadable),
+/// for one-level links such as the reinforcement code's [[rdi]]+0x08 = cqi (exe 0x14185447c).
+const DEREF_BYTES: usize = 0x40;
+struct ArmySnap { army: usize, general: usize, units_seen: u32, bytes: Vec<u8>, deref: Vec<Vec<u8>> }
 static PROBE: Mutex<Vec<ArmySnap>> = Mutex::new(Vec::new());
-/// (unit, details) pairs seen: if units > distinct details, details is shared per unit type.
-static PROBE_UNITS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// (unit, details, effective mask from DATA at first sight) per unit: if units > distinct details,
+/// details is shared per unit type. The mask is captured in battle (natives are not visible in the
+/// battle Lua VM, so se_attr_units is read on the campaign map afterwards, from these copies).
+static PROBE_UNITS: Mutex<Vec<(usize, usize, u64)>> = Mutex::new(Vec::new());
 extern "system" { fn IsBadReadPtr(p: *const c_void, n: usize) -> i32; }
 unsafe fn readable(p: usize, n: usize) -> bool { p >= 0x10000 && IsBadReadPtr(p as *const c_void, n) == 0 }
 
-unsafe fn probe_unit(unit: usize) {
+/// Diagnostics are OFF unless armed from campaign Lua (se_attr_probe_arm(true)) before a test
+/// battle: shipped play never walks army memory.
+static PROBE_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Unit / details byte snapshots for the link search (armed only): the unit object up to its
+/// details pointer, and the details object up to the end of the attribute struct.
+const UNIT_SNAP: usize = MORALE_OWNER_DETAILS + 8;
+const DET_SNAP: usize = ATTR_STRUCT + 0x38;
+struct UnitSnap { unit: usize, army: usize, bytes: Vec<u8>, det: Vec<u8> }
+static UNIT_SNAPS: Mutex<Vec<UnitSnap>> = Mutex::new(Vec::new());
+
+unsafe fn snap(p: usize, n: usize) -> Vec<u8> {
+    if readable(p, n) { core::slice::from_raw_parts(p as *const u8, n).to_vec() } else { Vec::new() }
+}
+
+unsafe fn probe_unit(unit: usize, mask: u64) {
+    if !PROBE_ARMED.load(Ordering::Relaxed) { return; }
     {
         let mut u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner());
-        if u.len() < 512 && !u.iter().any(|&(x, _)| x == unit) { u.push((unit, rq(unit + MORALE_OWNER_DETAILS))); }
+        if u.len() < 512 && !u.iter().any(|&(x, _, _)| x == unit) { u.push((unit, rq(unit + MORALE_OWNER_DETAILS), mask)); }
+    }
+    {
+        let mut s = UNIT_SNAPS.lock().unwrap_or_else(|p| p.into_inner());
+        if s.len() < 64 && !s.iter().any(|x| x.unit == unit) {
+            let army = if readable(unit + 0x80, 8) { rq(unit + 0x80) } else { 0 };
+            s.push(UnitSnap { unit, army, bytes: snap(unit, UNIT_SNAP), det: snap(rq(unit + MORALE_OWNER_DETAILS), DET_SNAP) });
+        }
     }
     if !readable(unit + 0x80, 8) { return; }
     let army = rq(unit + 0x80);
@@ -279,20 +386,54 @@ unsafe fn probe_unit(unit: usize) {
     if let Some(a) = g.iter_mut().find(|a| a.army == army) { a.units_seen += 1; return; }
     if g.len() >= PROBE_ARMIES || !readable(army, PROBE_BYTES) { return; }
     let bytes = core::slice::from_raw_parts(army as *const u8, PROBE_BYTES).to_vec();
+    let deref = (0..PROBE_BYTES / 8).map(|i| {
+        let p = usize::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        if p >= 0x10000 && p & 7 == 0 && readable(p, DEREF_BYTES) {
+            core::slice::from_raw_parts(p as *const u8, DEREF_BYTES).to_vec()
+        } else { Vec::new() }
+    }).collect();
     let general = if readable(army + 0x240, 8) { rq(army + 0x240) } else { 0 };
-    g.push(ArmySnap { army, general, units_seen: 1, bytes });
+    g.push(ArmySnap { army, general, units_seen: 1, bytes, deref });
 }
 
-/// se_attr_probe(cqi) -> "army=<ptr> gen=<ptr> units=<n> hits=+0x..,+0x..|..." : the u32 offsets
+/// se_attr_probe(cqi) -> "army=<ptr> gen=<ptr> units=<n> hits=+0x..,+0x.. deref_hits=[+0xA]+0xB,..|..." : the u32 offsets
 /// in each army snapshot equal to cqi. se_attr_probe() -> snapshot count. Read-only diagnostics.
 unsafe extern "C" fn se_attr_probe(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let g = PROBE.lock().unwrap_or_else(|p| p.into_inner());
     if (api.type_)(l, 1) != 3 { // LUA_TNUMBER
         let u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner());
-        let mut d: Vec<usize> = u.iter().map(|&(_, d)| d).collect();
+        let mut d: Vec<usize> = u.iter().map(|&(_, d, _)| d).collect();
         d.sort_unstable(); d.dedup();
         lua::push_str(l, &format!("armies={};units={};distinct_details={}", g.len(), u.len(), d.len()));
+        return 1;
+    }
+    // several needles: search every snapshot (armies, their one-level derefs, units, details)
+    let top = (api.gettop)(l);
+    if top >= 2 {
+        let s = UNIT_SNAPS.lock().unwrap_or_else(|p| p.into_inner());
+        let find = |b: &[u8], v: u32| -> Vec<usize> {
+            (0..b.len().saturating_sub(3)).step_by(4).filter(|&o| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) == v).collect()
+        };
+        let mut out = String::new();
+        for i in 1..=top.min(16) {
+            let v = (api.tointeger)(l, i) as u32;
+            let mut hits = Vec::new();
+            for (ai, a) in g.iter().enumerate() {
+                for o in find(&a.bytes, v) { hits.push(format!("A{ai}+{o:#x}")); }
+                for (q, d) in a.deref.iter().enumerate() { for o in find(d, v) { hits.push(format!("A{ai}[+{:#x}]+{o:#x}", q * 8)); } }
+            }
+            for (ui, u) in s.iter().enumerate() {
+                let ai = g.iter().position(|a| a.army == u.army).map(|x| x as i64).unwrap_or(-1);
+                let gen = g.iter().any(|a| a.general == u.unit);
+                for o in find(&u.bytes, v) { hits.push(format!("U{ui}(A{ai}{})+{o:#x}", if gen { ",gen" } else { "" })); }
+                for o in find(&u.det, v) { hits.push(format!("D{ui}(A{ai})+{o:#x}", )); }
+            }
+            let n = hits.len();
+            hits.truncate(40);
+            out.push_str(&format!("{v}:n={n}:{}|", hits.join(",")));
+        }
+        lua::push_str(l, &out);
         return 1;
     }
     let cqi = (api.tointeger)(l, 1) as u32;
@@ -301,10 +442,158 @@ unsafe extern "C" fn se_attr_probe(l: *mut LuaState) -> c_int {
         let hits: Vec<String> = (0..PROBE_BYTES - 3).step_by(4)
             .filter(|&o| u32::from_le_bytes([a.bytes[o], a.bytes[o + 1], a.bytes[o + 2], a.bytes[o + 3]]) == cqi)
             .map(|o| format!("+{o:#x}")).collect();
-        out.push_str(&format!("army={:#x} gen={:#x} units={} hits={}|", a.army, a.general, a.units_seen, hits.join(",")));
+        let mut dh = Vec::new();
+        for (i, d) in a.deref.iter().enumerate() {
+            for o in (0..d.len().saturating_sub(3)).step_by(4) {
+                if u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) == cqi { dh.push(format!("[+{:#x}]+{o:#x}", i * 8)); }
+            }
+        }
+        out.push_str(&format!("army={:#x} gen={:#x} units={} hits={} deref_hits={}|", a.army, a.general, a.units_seen, hits.join(","), dh.join(",")));
     }
     lua::push_str(l, &out);
     1
+}
+
+/// se_attr_units() -> per-unit check for one test battle (read-only):
+/// "units=N;with_steady=a;with_oath=b;with_mountain=c;with_exp=d;mb_samples=distinct/known;exp_samples=distinct/known|
+///  <details>:<bits>,..."  where <bits> lists the 56-59 bits set on that unit, and a sample is "known"
+/// when its details pointer is one of the probed units (proves both hooks see the same details object).
+/// A stock battle must show with_*=0 and no samples.
+unsafe extern "C" fn se_attr_units(l: *mut LuaState) -> c_int {
+    let u = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut with = [0u32; N_FEATURES];
+    let mut rows = Vec::new();
+    for &(_, det, m) in u.iter() {
+        let mut tags = Vec::new();
+        for f in 0..N_FEATURES { if has(m, ATTR_BITS[f]) { with[f] += 1; tags.push(ATTR_BITS[f].to_string()); } }
+        if !tags.is_empty() && rows.len() < 64 { rows.push(format!("{det:#x}:{}", tags.join("+"))); }
+    }
+    let known: Vec<usize> = u.iter().map(|&(_, d, _)| d).collect();
+    let ring = |r: &[AtomicUsize; RING]| {
+        let mut v: Vec<usize> = r.iter().map(|x| x.load(Ordering::Relaxed)).filter(|&d| d != 0).collect();
+        v.sort_unstable(); v.dedup();
+        let k = v.iter().filter(|d| known.contains(d)).count();
+        format!("{}/{}", v.len(), k)
+    };
+    lua::push_str(l, &format!(
+        "units={};with_steady={};with_oath={};with_mountain={};with_exp={};mb_samples={};exp_samples={}|{}",
+        u.len(), with[F_STEADY], with[F_OATH], with[F_MOUNTAIN], with[F_EXPENDABLE],
+        ring(&SE_ATTR_MB_RING), ring(&SE_ATTR_EXP_RING), rows.join(",")));
+    1
+}
+
+/// exe 0x238b5ae: army = [unit+0x80], general's battle unit = [army+0x240] (0 = none).
+/// Armies without a general never send the general-lost kinds 22-24, so Oathbound is only
+/// started where a general exists (otherwise nothing would ever clear it).
+unsafe fn army_has_general(unit: usize) -> bool {
+    if !readable(unit + 0x80, 8) { return false; }
+    let army = rq(unit + 0x80);
+    army != 0 && readable(army + 0x240, 8) && rq(army + 0x240) != 0
+}
+
+/// se_attr_probe_arm(on) -> on : arm/disarm the read-only unit + army probe (default off).
+unsafe extern "C" fn se_attr_probe_arm(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let on = (api.toboolean)(l, 1) != 0;
+    PROBE_ARMED.store(on, Ordering::SeqCst);
+    SE_ATTR_FT_ARMED.store(on as usize, Ordering::SeqCst);
+    (api.pushboolean)(l, on as c_int);
+    1
+}
+
+/// Test bits of a mask as letters: S steady, O oath, M mountain, E expendable, a/b/c markers,
+/// U unbreakable (40), g grants done (61), L general lost (62), u SE set unbreakable (63).
+fn tags(m: u64) -> String {
+    let mut s = String::new();
+    for (bit, c) in [(57, 'S'), (58, 'O'), (59, 'M'), (56, 'E'), (49, 'a'), (50, 'b'), (51, 'c'), (40, 'U'),
+                     (MARK_GRANTS_DONE, 'g'), (MARK_GENERAL_LOST, 'L'), (MARK_SE_UNBREAKABLE, 'u')] {
+        if has(m, bit) { s.push(c); }
+    }
+    if s.is_empty() { s.push('-'); }
+    s
+}
+
+/// se_attr_ledger([kind]) -> one line per unit the morale detour saw while armed:
+/// "<i>:<det>:<tags0>><tags>:k<kind>=n/sum/min;drop=n/sum;k22-24=n|". kind (default 42) selects the
+/// detailed kind; the line also counts kinds 4 and 22-24. Read-only; battle-safe.
+unsafe extern "C" fn se_attr_ledger(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let k = if (api.type_)(l, 1) == 3 { ((api.tointeger)(l, 1) as usize).min(LEDGER_KINDS - 1) } else { MORALE_FRIENDS_ROUTING as usize };
+    let g = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut out = String::new();
+    for (i, e) in g.iter().enumerate() {
+        let lost: u32 = MORALE_GENERAL_LOST.iter().map(|&x| e.n[x as usize]).sum();
+        let kinds: Vec<String> = (0..LEDGER_KINDS).filter(|&x| e.n[x] > 0).map(|x| x.to_string()).collect();
+        out.push_str(&format!("{i}:{:#x}:{}>{}:k{k}={}/{}/{};drop={}/{};k4={};k22-24={};kinds={}|",
+            e.det, tags(e.mask0), tags(e.mask), e.n[k], e.sum[k], e.min[k], e.drop_n, e.drop_sum,
+            e.n[MORALE_GENERAL_ALIVE as usize], lost, kinds.join(".")));
+    }
+    lua::push_str(l, &out);
+    1
+}
+
+/// The kv rules object of a fatigue entity, read the way exe 0x1422da621.. does (0x142004d40 then
+/// 0x14092f9f0), as plain reads: [[[e+0x60]+0x3f0]+0x20] = x; kv = [x+0x150a8] when byte
+/// [x+0x161ea] != 0 (the getter's cached path). None when anything is unreadable or not cached.
+unsafe fn kv_rules(entity: usize) -> Option<usize> {
+    let rd = |p: usize| if readable(p, 8) { Some(rq(p)) } else { None };
+    let a = rd(entity + 0x58 + 8)?;
+    let b = rd(a + 0x3f0)?;
+    let x = rd(b + 0x20)?;
+    if !readable(x + 0x161ea, 1) || *((x + 0x161ea) as *const u8) == 0 { return None; }
+    let kv = rd(x + 0x150a8)?;
+    if readable(kv + 0x9c8, 4) { Some(kv) } else { None }
+}
+const KV_GRADIENT: [usize; 3] = [0x8f8, 0x960, 0x9c8]; // used for gradient > 0.05 / > 0.1 / > 0.2
+const GRAD_STEPS: [f32; 3] = [0.05, 0.1, 0.2];
+
+/// se_attr_fatigue() -> "kv=<p50>,<p75>,<p100>;records=N|<det>:<tags>:ticks=..;band=n0/n1/n2/n3;
+/// neg=..;esi=..;g_mean=..;delta=..|..." per details pointer. band k = gradient above step k
+/// (0 = none); neg = ticks with gradient < -0.05; delta = sum over gradient ticks of
+/// esi * (pct - 100) / 100, i.e. the fatigue the gradient block changes (applied for most units,
+/// avoided for a Mountain Born unit, whose ticks skip the block). Read-only; battle-safe.
+unsafe extern "C" fn se_attr_fatigue(l: *mut LuaState) -> c_int {
+    let total = SE_ATTR_FT_IDX.load(Ordering::Relaxed) as usize;
+    let n = total.min(FT_RING);
+    struct Agg { det: usize, ent: usize, ticks: u32, band: [u32; 4], neg: u32, esi: i64, gsum: f64, dband: [i64; 4] }
+    let mut aggs: Vec<Agg> = Vec::new();
+    for i in 0..n {
+        let ent = SE_ATTR_FT_RING[i * 4].load(Ordering::Relaxed) as usize;
+        let det = SE_ATTR_FT_RING[i * 4 + 1].load(Ordering::Relaxed) as usize;
+        let w = SE_ATTR_FT_RING[i * 4 + 2].load(Ordering::Relaxed);
+        let g = f32::from_bits(w as u32);
+        let esi = (w >> 32) as u32 as i32;
+        let j = match aggs.iter().position(|a| a.det == det) {
+            Some(j) => j,
+            None => { if aggs.len() >= 64 { continue; } aggs.push(Agg { det, ent, ticks: 0, band: [0; 4], neg: 0, esi: 0, gsum: 0.0, dband: [0; 4] }); aggs.len() - 1 }
+        };
+        let a = &mut aggs[j];
+        let b = GRAD_STEPS.iter().rposition(|&s| g > s).map(|x| x + 1).unwrap_or(0);
+        a.ticks += 1; a.band[b] += 1; a.esi += esi as i64; a.gsum += g as f64; a.dband[b] += esi as i64;
+        if g < -0.05 { a.neg += 1; }
+    }
+    let kv = aggs.iter().find_map(|a| kv_rules(a.ent));
+    let pct: Option<[i32; 3]> = kv.map(|k| core::array::from_fn(|i| core::ptr::read_unaligned((k + KV_GRADIENT[i]) as *const i32)));
+    let masks = PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut out = match pct { Some(p) => format!("kv={},{},{};records={total}|", p[0], p[1], p[2]), None => format!("kv=?;records={total}|") };
+    for a in aggs.iter() {
+        let m = masks.iter().find(|&&(_, d, _)| d == a.det).map(|&(_, _, m)| tags(m)).unwrap_or_else(|| "?".into());
+        let delta: i64 = match pct { Some(p) => (1..4).map(|b| a.dband[b] * (p[b - 1] as i64 - 100) / 100).sum(), None => 0 };
+        out.push_str(&format!("{:#x}:{m}:ticks={};band={}/{}/{}/{};neg={};esi={};g_mean={:.3};delta={}|",
+            a.det, a.ticks, a.band[0], a.band[1], a.band[2], a.band[3], a.neg, a.esi, a.gsum / a.ticks.max(1) as f64, delta));
+    }
+    lua::push_str(l, &out);
+    1
+}
+
+/// Battle-side read-only natives (registered into battle globals too, see hook.rs).
+pub unsafe fn register_battle(l: *mut LuaState) {
+    lua::set_global_fn(l, "se_attr_info", se_attr_info);
+    lua::set_global_fn(l, "se_attr_units", se_attr_units);
+    lua::set_global_fn(l, "se_attr_ledger", se_attr_ledger);
+    lua::set_global_fn(l, "se_attr_fatigue", se_attr_fatigue);
+    lua::set_global_fn(l, "se_attr_probe", se_attr_probe);
+    lua::set_global_fn(l, "se_attr_probe_arm", se_attr_probe_arm);
 }
 
 /// OPEN RE: battle unit -> (force cqi, side, pos). Until it is found no grant is applied.
@@ -338,6 +627,22 @@ extern "C" {
 core::arch::global_asm!(
     ".globl se_attr_mb_entry",
     "se_attr_mb_entry:",
+    // test ledger (armed only): rec[(idx++) & mask] = { entity rdi, details, gradient bits, esi }
+    "cmp qword ptr [rip + {ftarm}], 0",
+    "je 3f",
+    "mov edx, 1",
+    "lock xadd qword ptr [rip + {ftidx}], rdx",
+    "and edx, {ftmask}",
+    "shl rdx, 5",
+    "lea rax, [rip + {ftring}]",
+    "add rax, rdx",
+    "mov qword ptr [rax], rdi",
+    "mov rcx, qword ptr [rdi + 0x328]",
+    "mov qword ptr [rax + 8], rcx",
+    "mov ecx, dword ptr [rdi + 0x278]",
+    "mov dword ptr [rax + 16], ecx",
+    "mov dword ptr [rax + 20], esi",
+    "3:",
     "cmp qword ptr [rip + {on}], 0",
     "je 2f",
     "mov rcx, qword ptr [rdi + 0x328]",
@@ -352,14 +657,26 @@ core::arch::global_asm!(
     "bt rax, 59",
     "jnc 2f",
     "lock inc qword ptr [rip + {cnt}]",
+    // sample ring: ring[(idx++) & 63] = details (rcx); rax/rdx are free on the skip path
+    "mov edx, 1",
+    "lock xadd qword ptr [rip + {ridx}], rdx",
+    "and edx, 63",
+    "lea rax, [rip + {ring}]",
+    "mov qword ptr [rax + rdx*8], rcx",
     "jmp qword ptr [rip + {skip}]",
     "2:",
     "movss xmm0, dword ptr [rdi + 0x278]",
     "jmp qword ptr [rip + {back}]",
     on = sym SE_ATTR_MB_ON,
     cnt = sym SE_ATTR_MB_SKIPS,
+    ridx = sym SE_ATTR_MB_RING_IDX,
+    ring = sym SE_ATTR_MB_RING,
     skip = sym SE_ATTR_MB_SKIP,
     back = sym SE_ATTR_MB_BACK,
+    ftarm = sym SE_ATTR_FT_ARMED,
+    ftidx = sym SE_ATTR_FT_IDX,
+    ftring = sym SE_ATTR_FT_RING,
+    ftmask = const FT_RING - 1,
 );
 
 unsafe fn install_mountain(b: usize) -> Result<(), String> {
@@ -438,6 +755,13 @@ core::arch::global_asm!(
     "jc 1f",
     "2:",
     "lock inc qword ptr [rip + {cnt}]",
+    // sample ring: ring[(idx++) & 63] = the skipped friend's details ([rbx+0x3a60], non-zero here)
+    "mov rcx, qword ptr [rbx + 0x3a60]",
+    "mov edx, 1",
+    "lock xadd qword ptr [rip + {ridx}], rdx",
+    "and edx, 63",
+    "lea rax, [rip + {ring}]",
+    "mov qword ptr [rax + rdx*8], rcx",
     "jmp qword ptr [rip + {skip}]",
     "1:",
     "mov rax, qword ptr [rsi + 0x10]",
@@ -445,6 +769,8 @@ core::arch::global_asm!(
     "jmp qword ptr [rip + {back}]",
     on = sym SE_ATTR_EXP_ON,
     cnt = sym SE_ATTR_EXP_SKIPS,
+    ridx = sym SE_ATTR_EXP_RING_IDX,
+    ring = sym SE_ATTR_EXP_RING,
     skip = sym SE_ATTR_EXP_SKIP,
     back = sym SE_ATTR_EXP_BACK,
 );
@@ -609,6 +935,10 @@ unsafe extern "C" fn se_attr_force_clear(l: *mut LuaState) -> c_int {
     GRANTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     PROBE.lock().unwrap_or_else(|p| p.into_inner()).clear();
     PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    for x in SE_ATTR_MB_RING.iter().chain(SE_ATTR_EXP_RING.iter()) { x.store(0, Ordering::Relaxed); }
+    LEDGER.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    UNIT_SNAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    SE_ATTR_FT_IDX.store(0, Ordering::Relaxed);
     (api.pushboolean)(l, 1);
     1
 }
@@ -639,8 +969,11 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_force_grant", se_attr_force_grant);
     lua::set_global_fn(l, "se_attr_force_clear", se_attr_force_clear);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
+    lua::set_global_fn(l, "se_attr_units", se_attr_units);
+    lua::set_global_fn(l, "se_attr_probe_arm", se_attr_probe_arm);
     lua::set_global_fn(l, "se_attr_ready", se_attr_ready);
     lua::set_global_fn(l, "se_attr_probe", se_attr_probe);
+    register_battle(l);
 }
 
 #[cfg(test)]
@@ -654,6 +987,9 @@ mod tests {
         assert!(has(1u64 << 63, MARK_SE_UNBREAKABLE));
         assert!(parse_filter("") == Some(Filter::All) && parse_filter("retinue") == Some(Filter::Retinue));
         assert!(parse_filter("cav_shk") == Some(Filter::Class("cav_shk".into())) && parse_filter("a b").is_none());
+        // 11 Dec proof battle: only Steady Ranks and Expendable ship on by default
+        assert_eq!(DEFAULT_ON, [true, false, false, true]);
+        assert_eq!(MARK_BITS, [49, 50, 51]);
     }
     /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
     /// +0x20, removed-mask at +0x28, struct at details+0x36f8; the asm stubs use the summed offsets.
