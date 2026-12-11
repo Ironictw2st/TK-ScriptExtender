@@ -184,26 +184,26 @@ unsafe fn commander_force(ch: usize) -> usize {
     rq(f)
 }
 
-/// Character-led groups: retinue +0x70 -> commander link -> vf38 = commander character (0 = none).
-/// Same walk as the engine's own add-character function (0x14140d730 loop).
+/// Living generals in the force, as the script's military_force:character_list() builds them
+/// (0x141433a60 first loop): force+0x740 = array of ptr->character, count at +0x73c; a character
+/// whose [[[[ch+0xf0]]+0x68]+0x560]+0x38 == 10 is skipped (the binding passes 10). A dead general
+/// is not in this list, so his group (now a captain group) is not counted. Live t4: the retinue
+/// commander link still pointed at the dead general and he still had a force pointer.
 unsafe fn character_groups(force: usize) -> u32 {
-    let c = rq(force + 0x5e8);
-    let n = rd32(c + 0x24).min(16) as usize;
-    let arr = rq(c + 0x28);
+    let n = rd32(force + 0x73c).min(64) as usize;
+    let arr = rq(force + 0x740);
+    if arr == 0 { return 0; }
     let mut k = 0;
     for i in 0..n {
-        let ret = rq(rq(arr + i * 8));
-        let link = rq(ret + 0x70);
-        if link == 0 { continue; }
-        let obj = rq(link);
-        let vt = rq(obj);
-        let f = rq(vt + 0x38);
-        if f == 0 { continue; }
-        let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(f);
-        let ch = vf(obj);
-        // any force, not "== this force": the pointer 0x141a53cd0 yields is not proven to be the
-        // MILITARY_FORCE itself; a dead general (captain group) has none (null in the t3 CTD)
-        if ch != 0 && commander_force(ch) != 0 { k += 1; }
+        let ch = rq(rq(arr + i * 8));
+        if ch == 0 { continue; }
+        let p = rq(ch + 0xf0);
+        let q = if p != 0 { rq(p) } else { 0 };
+        let r = if q != 0 { rq(q + 0x68) } else { 0 };
+        let t = if r != 0 { rq(r) } else { 0 };
+        let rec = if t != 0 { rq(t + 0x560) } else { 0 };
+        if rec != 0 && rd32(rec + 0x38) == 10 { continue; }
+        k += 1;
     }
     k
 }
@@ -580,6 +580,43 @@ unsafe extern "C" fn se_captain_probe(l: *mut LuaState) -> c_int {
     }
 }
 
+/// se_captain_chdiff(query_military_force, cqi) -> text: per group commander ptr + its force ptr,
+/// and the byte offsets (0..0x800) where exactly one commander differs from all the others which agree
+/// (dead-flag hunt: one dead general among live ones).
+unsafe extern "C" fn se_captain_chdiff(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let cqi = (api.tointeger)(l, 2) as u32;
+    let f = match force_from_arg(l, 1, cqi) { Ok(f) => f, Err(e) => { lua::push_str(l, &e); return 1; } };
+    let c = rq(f + 0x5e8);
+    let n = rd32(c + 0x24).min(16) as usize;
+    let arr = rq(c + 0x28);
+    let mut chs = Vec::new();
+    let mut out = String::new();
+    for i in 0..n {
+        let ret = rq(rq(arr + i * 8));
+        let link = rq(ret + 0x70);
+        let obj = if link != 0 { rq(link) } else { 0 };
+        let fp = if obj != 0 { rq(rq(obj) + 0x38) } else { 0 };
+        let ch = if fp != 0 { let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(fp); vf(obj) } else { 0 };
+        let p1 = if ch != 0 { rq(ch + 0xf0) } else { 0 };
+        out.push_str(&format!("g{}: ret={:x} ch={:x} cf={:x} f0={:x} ret+0x78={:x} ret+0x80={:x}\n", i, ret, ch, if ch != 0 { commander_force(ch) } else { 0 }, p1, rq(ret + 0x78), rq(ret + 0x80)));
+        if ch != 0 { chs.push(ch); }
+    }
+    if chs.len() >= 3 {
+        for off in (0..0x800usize).step_by(1) {
+            let v: Vec<u8> = chs.iter().map(|&ch| rd8(ch + off)).collect();
+            for odd in 0..v.len() {
+                let others: Vec<u8> = v.iter().enumerate().filter(|(j, _)| *j != odd).map(|(_, b)| *b).collect();
+                if others.iter().all(|b| *b == others[0]) && v[odd] != others[0] {
+                    out.push_str(&format!("off {:#x}: g{} = {:#x}, others {:#x}\n", off, odd, v[odd], others[0]));
+                }
+            }
+        }
+    }
+    lua::push_str(l, &out);
+    1
+}
+
 pub fn info() -> String {
     let n = GATE_N.load(Ordering::Acquire).min(GATE_MAX);
     let ids: Vec<String> = (0..n).map(|i| GATE[i].load(Ordering::Relaxed).to_string()).collect();
@@ -600,6 +637,7 @@ unsafe extern "C" fn se_captain_info(l: *mut LuaState) -> c_int {
 pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_captain_info", se_captain_info);
     lua::set_global_fn(l, "se_captain_probe", se_captain_probe);
+    lua::set_global_fn(l, "se_captain_chdiff", se_captain_chdiff);
     if INSTALLED.load(Ordering::Relaxed) {
         lua::set_global_fn(l, "se_captain_gate_set", se_captain_gate_set);
     }
