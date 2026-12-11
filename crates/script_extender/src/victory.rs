@@ -161,6 +161,25 @@ unsafe fn diag_dump(alliance: usize, n: u64) {
             l += &format!(" {i}:{:?}/{:?}", rd(e + 0x5c).map(|x| x as i32), rd(e + 0x60).map(|x| x as i32));
         }
         crate::log!("{l}");
+        // type records (+0xa8) of the first two: qwords, and any pointed-to text (utf8 / utf16 guess)
+        if n % (DIAG_EVERY * 10) == 0 {
+            for i in 0..cnt.min(2) {
+                let Some(r) = rq(p + i * 8).and_then(|e| rq(e + 0xa8)) else { continue };
+                let mut t = format!("victory diag: loc{i} rec={r:#x}");
+                for off in (0..0x40usize).step_by(8) {
+                    let Some(v) = rq(r + off) else { break };
+                    t += &format!(" +{off:#x}={}", rel(v));
+                    if v > 0x10000 && v < 0x7fff_ffff_ffff {
+                        if let Some(bytes) = crate::engineguard::bytes_at::<32>(v) {
+                            let a: String = bytes.iter().take_while(|&&c| c != 0).map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
+                            let w: String = bytes.chunks(2).take_while(|c| c[0] != 0).map(|c| if c[1] == 0 && (0x20..0x7f).contains(&c[0]) { c[0] as char } else { '.' }).collect();
+                            t += &format!("(\"{a}\"|\"{w}\")");
+                        }
+                    }
+                }
+                crate::log!("{t}");
+            }
+        }
     }
     // victory slot: the location's own fields (holder +0x5c/+0x60, type record +0xa8)
     if let Some(v) = rq(b + 0x1ae8).filter(|&v| v != 0) {
