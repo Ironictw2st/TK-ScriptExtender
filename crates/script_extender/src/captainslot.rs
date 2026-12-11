@@ -633,6 +633,52 @@ unsafe extern "C" fn se_captain_chdiff(l: *mut LuaState) -> c_int {
     1
 }
 
+/// [[[ch+0xf0]]+0xbe8] then deref: what 0x141a53cd0 returns (0 if any step is null).
+unsafe fn army_obj(ch: usize) -> usize {
+    let p = rq(ch + 0xf0);
+    let q = if p != 0 { rq(p) } else { 0 };
+    let r = if q != 0 { rq(q + 0xbe8) } else { 0 };
+    if r != 0 { rq(r) } else { 0 }
+}
+
+/// se_captain_links(query_military_force, cqi) -> text, one line per unit entry (force+0x610, count +0x60c):
+/// e=[[arr+i*8]], own=[[e+0x68]] (general's own unit), lead=[[[e+0x260]]+0xbd0] (the character the UI
+/// thinks leads this unit's group; crash 11 Dec read army_obj(lead) = 0), and army_obj of both.
+/// Then one line per retinue group: commander via +0x70 vf38 and its army_obj.
+unsafe extern "C" fn se_captain_links(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let cqi = (api.tointeger)(l, 2) as u32;
+    let f = match force_from_arg(l, 1, cqi) { Ok(f) => f, Err(e) => { lua::push_str(l, &e); return 1; } };
+    let mut out = String::new();
+    let n2 = rd32(f + 0x60c).min(64) as usize;
+    let a2 = rq(f + 0x610);
+    for i in 0..n2 {
+        let e = if a2 != 0 { rq(rq(a2 + i * 8)) } else { 0 };
+        if e == 0 { out.push_str(&format!("u{}: null\n", i)); continue; }
+        let o = rq(e + 0x68);
+        let own = if o != 0 { rq(o) } else { 0 };
+        let x = rq(e + 0x260);
+        let xo = if x != 0 { rq(x) } else { 0 };
+        let lk = if xo != 0 { rq(xo + 0xbd0) } else { 0 };
+        let lead = if lk != 0 { rq(lk) } else { 0 };
+        out.push_str(&format!("u{}: e={:x} own={:x} ownarmy={:x} x={:x} lead={:x} leadarmy={:x}\n", i, e, own,
+            if own != 0 { army_obj(own) } else { 0 }, xo, lead, if lead != 0 { army_obj(lead) } else { 0 }));
+    }
+    let c = rq(f + 0x5e8);
+    let n = rd32(c + 0x24).min(16) as usize;
+    let arr = rq(c + 0x28);
+    for i in 0..n {
+        let ret = rq(rq(arr + i * 8));
+        let link = rq(ret + 0x70);
+        let obj = if link != 0 { rq(link) } else { 0 };
+        let fp = if obj != 0 { rq(rq(obj) + 0x38) } else { 0 };
+        let ch = if fp != 0 { let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(fp); vf(obj) } else { 0 };
+        out.push_str(&format!("g{}: ret={:x} ch={:x} army={:x}\n", i, ret, ch, if ch != 0 { army_obj(ch) } else { 0 }));
+    }
+    lua::push_str(l, &out);
+    1
+}
+
 pub fn info() -> String {
     let n = GATE_N.load(Ordering::Acquire).min(GATE_MAX);
     let ids: Vec<String> = (0..n).map(|i| GATE[i].load(Ordering::Relaxed).to_string()).collect();
@@ -654,6 +700,7 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_captain_info", se_captain_info);
     lua::set_global_fn(l, "se_captain_probe", se_captain_probe);
     lua::set_global_fn(l, "se_captain_chdiff", se_captain_chdiff);
+    lua::set_global_fn(l, "se_captain_links", se_captain_links);
     if INSTALLED.load(Ordering::Relaxed) {
         lua::set_global_fn(l, "se_captain_gate_set", se_captain_gate_set);
     }
