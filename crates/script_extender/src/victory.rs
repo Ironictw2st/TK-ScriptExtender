@@ -290,34 +290,26 @@ pub fn scaled_tickets(start: u32, t: &HoldTimer) -> u32 {
 }
 
 
-/// cfg victory_points_bar (default 1 while testing): show the engine's own victory bar by giving the town point the
-/// "victory" capture-point type record (found next to its own record in the DB table, same row size).
+/// cfg victory_points_bar (default on; "0" = off): show the engine's own victory-point bar. The HUD's
+/// CcoBattleRoot.VictoryCapturePointContext getter (exe+0x30c4490) returns the first capture location with byte +0x59
+/// set; unwalled towns have none, so the town point gets that flag.
 pub fn bar_enabled() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| crate::build::config_value("victory_points_bar").as_deref() != Some("0"))
 }
 
-// capture_point -> tower records were 0x140 apart in both runs; row order unknown, so scan 8-byte steps nearby
-const REC_SCAN: i64 = 0x1800;
+const VICTORY_FLAG: usize = 0x59;
 
 unsafe fn rec_key(rec: usize) -> Option<String> {
     let raw = crate::engineguard::bytes_at::<16>(rec + 8)?;
     short_key(&raw).map(str::to_string)
 }
 
-unsafe fn make_victory_type(loc: usize) {
-    let Some(own) = rq(loc + 0xa8) else { return };
-    for k in (-REC_SCAN / 8)..=(REC_SCAN / 8) {
-        let r = (own as i64 + k * 8) as usize;
-        // same record layout: same first qword (record vtable) as our own record
-        if rq(r) != rq(own) { continue; }
-        if rec_key(r).as_deref() == Some("victory") {
-            if crate::engineguard::bytes_at::<8>(loc + 0xa8).is_some() { core::ptr::write_volatile((loc + 0xa8) as *mut usize, r); }
-            log!("victory: town point {loc:#x} type capture_point -> victory (record {r:#x}, step {k:+} x8)");
-            return;
-        }
-    }
-    log!("victory: no 'victory' capture_point_types record found near {own:#x}; bar stays hidden");
+unsafe fn mark_victory_point(loc: usize) {
+    if crate::engineguard::bytes_at::<1>(loc + VICTORY_FLAG).is_none() { return; }
+    let was = core::ptr::read_volatile((loc + VICTORY_FLAG) as *const u8);
+    core::ptr::write_volatile((loc + VICTORY_FLAG) as *mut u8, 1);
+    log!("victory: town point {loc:#x} marked as the victory point (+0x59 {was} -> 1)");
 }
 
 unsafe fn town_point(b: usize) -> Option<usize> {
@@ -349,7 +341,7 @@ unsafe fn vp_tick(alliance: usize) {
         let attacker = if defender == 1 { 0 } else { 1 };
         let start = rq(b + 0x150).and_then(|arr| rq(arr + defender.max(0) as usize * 8)).and_then(|a| rd(a + 0xb4)).unwrap_or(0);
         let active = pending && loc.is_some() && (0..=1).contains(&defender) && start > 0;
-        if active && bar_enabled() { if let Some(l) = loc { make_victory_type(l); } }
+        if active && bar_enabled() { if let Some(l) = loc { mark_victory_point(l); } }
         log!("victory: battle {b:#x} active={active} (unwalled setup={pending}, town point={:?}, defender={defender}, tickets={start})", loc.map(|l| l as *const u8));
         *g = Some(Live { b, active, loc: loc.unwrap_or(0), attacker, defender, orig_tw, start_tickets: start,
             last_ms: clock_ms(b).unwrap_or(0), last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });
@@ -370,11 +362,17 @@ unsafe fn vp_tick(alliance: usize) {
     // countdown = defender ticket bar (engine HUD), 0 = the engine's own ticket defeat
     wd(def + 0xb4, if verdict == Verdict::AttackerWins { 0 } else { scaled_tickets(l.start_tickets, &l.timer) });
     // H3: the holder wins at timeout; nobody holding = the vanilla winner
+    // (only near the limit: the HUD's DefendingAllianceContext follows this index, so writing it early would hide the bar)
     if let Some(t) = rq(b + 0x10) {
-        let tw = match timeout_winner(holder) { Some(Holder::Attacker) => l.attacker, Some(Holder::Defender) => l.defender, _ => l.orig_tw };
-        wd(t + 0xe0, tw as u32);
+        let limit_ms = rd(t + 0xdc).map(f32::from_bits).filter(|v| v.is_finite() && *v > 0.0).map(|v| (v * 1000.0) as u32);
+        if let Some(lim) = limit_ms {
+            if now + 3000 >= lim {
+                let tw = match timeout_winner(holder) { Some(Holder::Attacker) => l.attacker, Some(Holder::Defender) => l.defender, _ => l.orig_tw };
+                wd(t + 0xe0, tw as u32);
+            }
+        }
     }
-    if verdict == Verdict::AttackerWins { l.won = true; log!("victory: attacker held the town point {} s: defender tickets -> 0", HOLD_MS / 1000); }
+    if verdict == Verdict::AttackerWins { l.won = true; log!("victory: attacker held the town point {} s: defender tickets -> 0 (battle ms {now})", HOLD_MS / 1000); }
 }
 
 // --------------------------------------------------------------------------------------------
