@@ -201,7 +201,9 @@ unsafe fn character_groups(force: usize) -> u32 {
         if f == 0 { continue; }
         let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(f);
         let ch = vf(obj);
-        if ch != 0 && commander_force(ch) == force { k += 1; }
+        // any force, not "== this force": the pointer 0x141a53cd0 yields is not proven to be the
+        // MILITARY_FORCE itself; a dead general (captain group) has none (null in the t3 CTD)
+        if ch != 0 && commander_force(ch) != 0 { k += 1; }
     }
     k
 }
