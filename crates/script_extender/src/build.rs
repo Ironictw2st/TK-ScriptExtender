@@ -187,7 +187,7 @@ pub fn sync_tag() -> String {
     feed(&income_category.to_string());
     // save_chunking decides whether a large saved value survives a reload, so peers that differ
     // in it diverge after the first save / load
-    for key in ["ai_recruit_hook", "followup_hooks", "marriage_inlaws", "save_chunking", "duel_power_hook", "prebattle_single_delegate", "postbattle_single_continue", "naval_to_land", "followup_respond_hook", "engine_crash_guards", "guard_move_faction", "guard_cco_list_walk", "guard_ui_expr", "guard_battle_building", "guard_siege_leave", "cai_null_guard", "siege_force_assault", "creator_skill_trees", "battle_reinforcement_drag"] {
+    for key in ["ai_recruit_hook", "followup_hooks", "marriage_inlaws", "save_chunking", "duel_power_hook", "prebattle_single_delegate", "postbattle_single_continue", "naval_to_land", "followup_respond_hook", "engine_crash_guards", "guard_move_faction", "guard_cco_list_walk", "guard_ui_expr", "guard_battle_building", "guard_siege_leave", "cai_null_guard", "siege_force_assault", "creator_skill_trees", "battle_reinforcement_drag", "captain_retinue"] {
         feed(key);
         feed(if hook_enabled(key) { "1" } else { "0" });
     }
@@ -240,6 +240,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "battle_turtle_missile_block", "battle_turtle_flank_immunity", "battle_cantabrian",
     "battle_ranged_melee_targets", "battle_ranged_spread_targets",
     "attr_steady_ranks", "attr_oathbound", "attr_mountain_born",
+    "captain_retinue",
 ];
 
 /// Campaign-AI nudge switches: install the detours unless the key is "0" (default on; the nudges stay inert at strength 1.0 until the MCT values reach them). In the sync tag.

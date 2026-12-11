@@ -86,6 +86,7 @@ pub unsafe fn register(l: *mut LuaState) {
     crate::modsline::register(l);
     crate::sepatches::register(l);
     crate::siege::register(l);
+    crate::captainslot::register(l);
     crate::battlefix::register(l);
     crate::attributes::register(l);
 }

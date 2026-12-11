@@ -5367,4 +5367,61 @@ function se.dev.complete_tech(faction_key, tech_key)
 	end)
 end
 
+-- Fourth retinue (captainslot.rs, cfg captain_retinue; idea from Alex Zhao's "More Generals and
+-- Units per Army", our own implementation). Forces of gated factions may hold 4 retinue groups /
+-- 28 units, of which at most 3 are character-led (the 4th is a captain group). Inert until set.
+--
+-- se.query.captain_probe(force_cqi) -> table { groups, char_groups, units, fid, flag, gated, cap, ucap }
+function se.query.captain_probe(force_cqi)
+	local okn, err = need("se_captain_probe")
+	if not okn then return nil, err end
+	local cm, e = cm_()
+	if not cm then return nil, e end
+	local mf = cm:query_model():military_force_for_command_queue_index(force_cqi)
+	if not mf or mf:is_null_interface() then return nil, "no military force " .. str(force_cqi) end
+	local s, e2 = se_captain_probe(mf, force_cqi)
+	if not s then return nil, e2 end
+	local t = {}
+	for k, v in string.gmatch(str(s), "([%w_]+)=(%d+)") do t[k] = tonumber(v) end
+	return t
+end
+
+-- se.modify.captain_gate(faction_keys) -> ok, n_or_message
+--   faction_keys: list of faction keys (empty list = off). Each faction's engine id is read from
+--   one of its military forces, so a faction without a force is skipped (call again later, e.g.
+--   on MilitaryForceCreated). Deterministic from the model: safe in MP when called from the same
+--   model callback on every machine.
+function se.modify.captain_gate(faction_keys)
+	local okn, err = need("se_captain_gate_set", "se_captain_probe")
+	if not okn then return false, err end
+	local cm, e = cm_()
+	if not cm then return false, e end
+	local ids = {}
+	for _, key in ipairs(faction_keys or {}) do
+		local f = cm:query_faction(key)
+		if f and not f:is_null_interface() and not f:is_dead() then
+			local fl = f:military_force_list()
+			for i = 0, fl:num_items() - 1 do
+				local mf = fl:item_at(i)
+				local s = se_captain_probe(mf, mf:command_queue_index())
+				local fid = s and string.match(str(s), "fid=(%d+)")
+				if fid and fid ~= "0" then ids[#ids + 1] = fid break end
+			end
+		end
+	end
+	local n = se_captain_gate_set(table.concat(ids, ","))
+	return true, n
+end
+
+-- se.diag.captain() -> table { installed, gate = "id,..", calls, widened, char_refused, state }
+function se.diag.captain()
+	local okn, err = need("se_captain_info")
+	if not okn then return nil, err end
+	local s = str(se_captain_info())
+	local t = { state = string.match(s, "state=(.*)$"), gate = string.match(s, "gate=([%d,]*)") }
+	for k, v in string.gmatch(s, "([%w_]+)=(%d+);") do t[k] = tonumber(v) end
+	t.installed = t.installed == 1
+	return t
+end
+
 log("se_api loaded (dll " .. se.version() .. ")")

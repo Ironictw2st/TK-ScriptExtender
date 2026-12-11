@@ -61,6 +61,7 @@ mod engineguard;
 mod modsline;
 mod sepatches;
 mod siege;
+mod captainslot;
 mod battlefix;
 mod attributes;
 mod reinforce;
@@ -177,6 +178,8 @@ fn bootstrap() {
     sepatches::install(&table);
     crash::boot("siege");
     siege::install(&table);
+    crash::boot("captainslot");
+    captainslot::install(&table);
     battlefix::install(&table);
     attributes::install(&table);
     crash::boot("reinforce");
