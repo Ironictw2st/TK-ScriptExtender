@@ -62,6 +62,7 @@ mod modsline;
 mod sepatches;
 mod siege;
 mod battlefix;
+mod attributes;
 mod reinforce;
 mod status;
 
@@ -177,6 +178,7 @@ fn bootstrap() {
     crash::boot("siege");
     siege::install(&table);
     battlefix::install(&table);
+    attributes::install(&table);
     crash::boot("reinforce");
     reinforce::install(&table);
     ainudge::install(&table);

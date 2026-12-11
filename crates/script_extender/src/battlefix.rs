@@ -77,6 +77,9 @@ static CFG: OnceLock<[bool; N_FEATURES]> = OnceLock::new();
 pub fn cfg_enabled() -> [bool; N_FEATURES] {
     *CFG.get_or_init(|| core::array::from_fn(|i| crate::build::hook_enabled(KEYS[i])))
 }
+/// The D5 morale_contribution detour is live (F_FLANK and / or attributes.rs need it).
+static MORALE_HOOKED: AtomicBool = AtomicBool::new(false);
+pub fn morale_hooked() -> bool { MORALE_HOOKED.load(Ordering::SeqCst) }
 static INSTALLED: [AtomicBool; N_FEATURES] = [const { AtomicBool::new(false) }; N_FEATURES];
 static ON: [AtomicBool; N_FEATURES] = [const { AtomicBool::new(false) }; N_FEATURES];
 #[inline]
@@ -332,6 +335,10 @@ unsafe extern "C" fn se_bf_af_extra(formations: P, ret: usize) -> u8 {
 /// D5: no negative flank / rear morale while in formation 5, 9 or 10.
 unsafe extern "C" fn morale_detour(this: P, kind: u32, value: i32) -> usize {
     let orig: unsafe extern "C" fn(P, u32, i32) -> usize = core::mem::transmute(ORIG_MORALE.load(Ordering::Relaxed));
+    // 190E attributes (attributes.rs): Steady Ranks / Oathbound / force grants share this detour
+    if !this.is_null() {
+        if let Some(r) = crate::attributes::morale_filter(rq(this as usize + 0x10), kind, value) { return r; }
+    }
     if on(F_FLANK) && (kind == MORALE_FLANK || kind == MORALE_REAR) && value < 0 && !this.is_null() {
         bump(&MORALE_FLANK_NEG);
         let owner = rq(this as usize + 0x10);
@@ -884,13 +891,19 @@ pub fn install(t: &Table) {
     }
 
     let formation: Vec<usize> = (F_HOLD..=F_CANTABRIAN).filter(|&f| cfg[f]).collect();
-    if !formation.is_empty() {
+    // attributes.rs rides on the morale detour: install it even when F_FLANK itself is off
+    // (its runtime flag ON[F_FLANK] stays off then, so only the attribute rules run)
+    let mut want = cfg;
+    if crate::attributes::wants_morale() { want[F_FLANK] = true; }
+    if !formation.is_empty() || want[F_FLANK] {
         let outcome = if let Some(m) = alex.iter().find(|m| m.starts_with("z_shieldwall_rebuilt")) {
             Err(format!("inert: {m} is loaded and provides the same fixes"))
         } else {
             // SAFETY: every pre-check passes before anything is written; partial failures roll back.
-            unsafe { install_formation(b, &cfg) }.map_err(|e| format!("inert: {e}"))
+            unsafe { install_formation(b, &want) }.map_err(|e| format!("inert: {e}"))
         };
+        if outcome.is_ok() && want[F_FLANK] { MORALE_HOOKED.store(true, Ordering::SeqCst); }
+        if let Err(e) = &outcome { log!("battle fixes: formation group (and the attributes morale hook): {e}"); }
         for &f in &formation {
             states[f] = match &outcome {
                 Ok(()) => { INSTALLED[f].store(true, Ordering::SeqCst); "installed".to_string() }
