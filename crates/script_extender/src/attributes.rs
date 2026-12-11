@@ -17,20 +17,20 @@
 //!    already redirected, everything here stays inert.
 //! 2. **Steady Ranks** (cfg `attr_steady_ranks`, bit 57): negative morale of kind 42
 //!    (friends routing) is ignored. Rides on battlefix's D5 morale_contribution detour.
-//! 3. **Oathbound** (cfg `attr_oathbound`, bit 58): while the general lives the unit gets the
-//!    engine's own unbreakable (bit 40). Set on the unit's first morale contribution when its army
-//!    has a general unit ([[unit+0x80]+0x240] != 0; kind 4 "general alive" is config-gated off in 190E);
-//!    on "general died / fled" (kinds 22-24) the unit is marked and the bit is cleared again if
-//!    this module set it. Same morale detour.
+//! 3. **Oathbound** (cfg `attr_oathbound`, bit 58, default OFF until re-tested): the five engine
+//!    "unbreakable" tests in battle unit code (calls to 0xa57340 with bit 40) are redirected to
+//!    oath_test, which answers yes for an Oathbound unit while its own retinue general is present
+//!    and was never lost (retinue table at [unit+0x80]+0x238, see retinue_general_ok). Writes nothing
+//!    (the engine rewrites the unit's "has B" mask all the time; 11 Dec proof battle).
 //! 4. **Mountain Born** (cfg `attr_mountain_born`, bit 59): the fatigue tick (0x22da460) skips the
 //!    uphill multiplier (kv fatigue gradient_shallow / steep / very_steep). 8-byte movss at
 //!    exe+0x22da610 -> jmp to a stub + 3 nops; the stub returns to +0x22da618 or skips to
 //!    +0x22da692 (where esi, the fatigue amount, is used unchanged).
 //! 5. **Force grants** (campaign natives, for skill effects such as Oathbound; segate's Lua):
 //!    `se_attr_force_grant(force_cqi, key, side, pos)` -> bool, `se_attr_force_clear()` -> true.
-//!    The list is applied once per unit (marker bit 61) by ORing the key's bit into its mask.
-//!    OPEN: the battle unit -> force link is not RE'd yet (`unit_force` returns None), so grants
-//!    are stored and counted but not applied. Lead: reinforce's 0x14185447C (cqi at [[rdi]]+0x08).
+//!    In battle a bound army's granted bits are looked up (army_grant_bits), never written.
+//!    OPEN: the automatic battle army -> (side, pos) bind (no campaign cqi exists in battle memory,
+//!    11 Dec probe); se_attr_bind_ptr is a test-only stand-in. se_attr_ready stays false until then.
 //!
 //! MP: every feature changes the battle simulation; the three cfg keys are in build::sync_tag.
 //! Grants refuse in MP for now (false), until the apply path is deterministic and tested.
@@ -99,7 +99,7 @@ pub fn cfg_enabled() -> [bool; N_FEATURES] {
 /// battlefix asks this before installing its morale_contribution detour.
 pub fn wants_morale() -> bool {
     let c = cfg_enabled();
-    c[F_STEADY] || c[F_OATH]
+    c[F_STEADY]
 }
 
 static NAMES_ON: AtomicBool = AtomicBool::new(false);
@@ -296,41 +296,111 @@ unsafe fn ledger_note(unit: usize, st: usize, kind: u32, value: i32, dropped: bo
 }
 
 unsafe fn morale_filter_inner(unit: usize, st: usize, kind: u32, value: i32) -> Option<usize> {
-    let cell = cell_b(st);
-    if !has(core::ptr::read_unaligned(cell), MARK_GRANTS_DONE) {
-        probe_unit(unit, attrs(st)); // once per unit (the marker below); mask before any grant
-        let add = apply_grants(unit, st) | (1u64 << MARK_GRANTS_DONE);
-        core::ptr::write_unaligned(cell, core::ptr::read_unaligned(cell) | add);
-        // Oathbound start: kind 4 never comes in 190E (exe 0x238b626: only sent when the morale
-        // config int at +0x2cb8 > 0), so set it on first sight when the army has a general unit.
-        let m0 = attrs(st) | (core::ptr::read_unaligned(cell) & MARKERS);
-        if ON[F_OATH].load(Ordering::Relaxed) && has(m0, ATTR_BITS[F_OATH]) && !has(m0, MARK_GENERAL_LOST)
-            && !has(m0, BIT_UNBREAKABLE) && army_has_general(unit) {
-            let b = core::ptr::read_unaligned(cell);
-            core::ptr::write_unaligned(cell, b | (1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
-            bump(&OATH_SET);
-        }
-    }
-    let m = attrs(st) | (core::ptr::read_unaligned(cell) & MARKERS); // markers are ours, never "removed"
+    // No writes into the unit (11 Dec proof battle: the engine rewrites the "has B" mask all the
+    // time, so written bits and markers kept vanishing). Granted bits are looked up per army instead.
+    probe_unit(unit, attrs(st)); // armed only; once per unit
+    let m = unit_bits(unit, st);
     if ON[F_STEADY].load(Ordering::Relaxed) && kind == MORALE_FRIENDS_ROUTING && value < 0 && has(m, ATTR_BITS[F_STEADY]) {
         bump(&STEADY_IGNORED);
         return Some(1);
     }
-    if ON[F_OATH].load(Ordering::Relaxed) && has(m, ATTR_BITS[F_OATH]) {
-        if kind == MORALE_GENERAL_ALIVE && !has(m, MARK_GENERAL_LOST) && !has(m, BIT_UNBREAKABLE) {
-            let b = core::ptr::read_unaligned(cell);
-            core::ptr::write_unaligned(cell, b | (1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
-            bump(&OATH_SET);
-        } else if MORALE_GENERAL_LOST.contains(&kind) && !has(m, MARK_GENERAL_LOST) {
-            let mut n = core::ptr::read_unaligned(cell) | (1u64 << MARK_GENERAL_LOST);
-            if has(m, MARK_SE_UNBREAKABLE) {
-                n &= !((1u64 << BIT_UNBREAKABLE) | (1u64 << MARK_SE_UNBREAKABLE));
-                bump(&OATH_CLEARED);
-            }
-            core::ptr::write_unaligned(cell, n);
+    None
+}
+
+/// The unit's attribute bits as our features see them: its own masks plus bits granted to its army.
+unsafe fn unit_bits(unit: usize, st: usize) -> u64 {
+    let own = attrs(st);
+    let army = if readable(unit + 0x80, 8) { rq(unit + 0x80) } else { 0 };
+    let mut g = if army != 0 { army_grant_bits(army) } else { 0 };
+    if has(own, BIT_EXPENDABLE) { g &= !(1u64 << ATTR_BITS[F_STEADY]); }
+    own | g
+}
+
+// ---- Oathbound: retinue general state (exe 0x238b4c0, read 11 Dec) ----
+// retinue id = [[unit+0x58]+0x574] (-1 = none). Army [unit+0x80]: retinue table at +0x238 (ptr),
+// count at +0x234, entries 0x18 bytes: +0 general's unit, +8 retinue id, +0xc "general lost"
+// count (> 0 -> the engine sends kind 22), +0x10 "in range" count, +0x14 general present (byte).
+// Without a retinue the army-wide copies are used: +0x1a0 present, +0x1a4 lost, +0x1a8 in range.
+const RET_TABLE: usize = 0x238;
+const RET_COUNT: usize = 0x234;
+const RET_ENTRY: usize = 0x18;
+
+/// Some(true) when the unit's own general is present and was never lost; None when unreadable.
+unsafe fn retinue_general_ok(unit: usize) -> Option<bool> {
+    if !readable(unit + 0x80, 8) || !readable(unit + 0x58, 8) { return None; }
+    let army = rq(unit + 0x80);
+    let rr = rq(unit + 0x58);
+    if army < 0x10000 || rr < 0x10000 || !readable(rr + 0x574, 4) || !readable(army + RET_TABLE, 8) { return None; }
+    let rid = core::ptr::read_unaligned((rr + 0x574) as *const i32);
+    if rid == -1 {
+        if !readable(army + 0x1a0, 8) { return None; }
+        let present = *((army + 0x1a0) as *const u8) != 0;
+        let lost = core::ptr::read_unaligned((army + 0x1a4) as *const u32) > 0;
+        return Some(present && !lost);
+    }
+    let tab = rq(army + RET_TABLE);
+    let n = core::ptr::read_unaligned((army + RET_COUNT) as *const u32) as usize;
+    if tab < 0x10000 || n == 0 || n > 64 || !readable(tab, n * RET_ENTRY) { return None; }
+    for i in 0..n {
+        let e = tab + i * RET_ENTRY;
+        if core::ptr::read_unaligned((e + 8) as *const i32) == rid {
+            let lost = core::ptr::read_unaligned((e + 0xc) as *const u32) > 0;
+            let present = *((e + 0x14) as *const u8) != 0;
+            return Some(present && !lost);
         }
     }
-    None
+    Some(false)
+}
+
+/// Engine "unbreakable" tests (bit 40) in battle unit code: `add rcx,0x36f8; mov edx,0x28;
+/// call 0xa57340` at these five calls (read 11 Dec; a sixth, exe 0x2e25d03, takes another object
+/// and is left alone). They are redirected to oath_test.
+const RVA_UNBREAKABLE_CALLS: [usize; 5] = [0x2377fbb, 0x23a7b6a, 0x23af812, 0x23c6b64, 0x23c89b7];
+const RVA_ATTR_TEST: usize = 0xa57340;
+static ORIG_ATTR_TEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Stands in for 0xa57340(struct, bit) at the unbreakable calls: the engine's own answer, or true
+/// for an Oathbound unit whose retinue general is present. Writes nothing.
+unsafe extern "C" fn oath_test(st: P, bit: u32) -> u8 {
+    let orig: unsafe extern "C" fn(P, u32) -> u8 = core::mem::transmute(ORIG_ATTR_TEST.load(Ordering::Relaxed));
+    let r = orig(st, bit);
+    if r != 0 || bit != BIT_UNBREAKABLE || !ON[F_OATH].load(Ordering::Relaxed) { return r; }
+    let unit = (st as usize).wrapping_sub(ATTR_STRUCT);
+    // type check: this unit object keeps a pointer to itself at +0x3a60 (11 Dec probe)
+    if unit < 0x10000 || unit & 7 != 0 || !readable(unit + MORALE_OWNER_DETAILS, 8) || rq(unit + MORALE_OWNER_DETAILS) != unit { return r; }
+    if !has(unit_bits(unit, st as usize), ATTR_BITS[F_OATH]) { return r; }
+    if retinue_general_ok(unit) == Some(true) { bump(&OATH_SET); 1 } else { bump(&OATH_CLEARED); r }
+}
+
+unsafe fn install_oath(b: usize) -> Result<(), String> {
+    use crate::engineguard::{alloc_near, bytes_at, make_executable, write_code_for};
+    ORIG_ATTR_TEST.store(b + RVA_ATTR_TEST, Ordering::SeqCst);
+    // check every site first (all or nothing)
+    let mut sites = Vec::new();
+    for &rva in RVA_UNBREAKABLE_CALLS.iter() {
+        let site = b + rva;
+        let Some(x) = bytes_at::<17>(site - 12) else { return Err(format!("exe+{rva:#x} not readable")) };
+        if x[..12] != [0x48, 0x81, 0xc1, 0xf8, 0x36, 0x00, 0x00, 0xba, 0x28, 0x00, 0x00, 0x00] || x[12] != 0xe8 {
+            return Err(format!("exe+{rva:#x} differs ({:02x?})", x));
+        }
+        let tgt = (site as i64 + 5 + i32::from_le_bytes([x[13], x[14], x[15], x[16]]) as i64) as usize;
+        if tgt != b + RVA_ATTR_TEST { return Err(format!("exe+{rva:#x} already redirected (to {tgt:#x})")); }
+        sites.push(site);
+    }
+    for site in sites {
+        let page = alloc_near(site).ok_or("no free page within rel32 reach")?;
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&(oath_test as *const () as u64).to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xe0]); // mov rax, imm64; jmp rax
+        core::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+        make_executable(page, code.len());
+        let rel = page as i64 - (site as i64 + 5);
+        if rel < i32::MIN as i64 || rel > i32::MAX as i64 { return Err("stub out of rel32 reach".into()); }
+        let mut patch = [0xe8u8, 0, 0, 0, 0];
+        patch[1..].copy_from_slice(&(rel as i32).to_le_bytes());
+        write_code_for("attr_oathbound", KEYS[F_OATH], site, &patch)?;
+    }
+    Ok(())
 }
 
 // ---- link probe (read-only): RE 11 Dec, exe 0x238b4c0 (the general-alive / died morale
@@ -482,15 +552,6 @@ unsafe extern "C" fn se_attr_units(l: *mut LuaState) -> c_int {
     1
 }
 
-/// exe 0x238b5ae: army = [unit+0x80], general's battle unit = [army+0x240] (0 = none).
-/// Armies without a general never send the general-lost kinds 22-24, so Oathbound is only
-/// started where a general exists (otherwise nothing would ever clear it).
-unsafe fn army_has_general(unit: usize) -> bool {
-    if !readable(unit + 0x80, 8) { return false; }
-    let army = rq(unit + 0x80);
-    army != 0 && readable(army + 0x240, 8) && rq(army + 0x240) != 0
-}
-
 /// se_attr_probe_arm(on) -> on : arm/disarm the read-only unit + army probe (default off).
 unsafe extern "C" fn se_attr_probe_arm(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
@@ -586,8 +647,90 @@ unsafe extern "C" fn se_attr_fatigue(l: *mut LuaState) -> c_int {
     1
 }
 
+/// se_attr_ud(obj) -> where the engine army / unit pointers sit inside a battle script object
+/// (e.g. bm:alliances():item(1):armies():item(1), or a script unit's .unit): "ud=<p>;hits=..."
+/// with hits "A<i>@+off" (ud+off holds army i of the probe) or "A<i>@[+off]+off2" (one deref),
+/// same for "U<k>" (unit k of the unit snapshots). Read-only; armed probe snapshots needed.
+unsafe extern "C" fn se_attr_ud(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let ud = (api.touserdata)(l, 1) as usize;
+    let armies: Vec<usize> = PROBE.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|a| a.army).collect();
+    let units: Vec<usize> = UNIT_SNAPS.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|u| u.unit).collect();
+    let name = |v: usize| -> Option<String> {
+        if v == 0 { return None; }
+        if let Some(i) = armies.iter().position(|&a| a == v) { return Some(format!("A{i}")); }
+        units.iter().position(|&u| u == v).map(|k| format!("U{k}"))
+    };
+    let mut hits = Vec::new();
+    let mut raw = Vec::new();
+    if readable(ud, 0x40) {
+        for o in (0..0x40).step_by(8) {
+            let v = rq(ud + o);
+            raw.push(format!("{v:#x}"));
+            if let Some(n) = name(v) { hits.push(format!("{n}@+{o:#x}")); }
+            if v >= 0x10000 && v & 7 == 0 && readable(v, 0x100) {
+                for o2 in (0..0x100).step_by(8) {
+                    if let Some(n) = name(rq(v + o2)) { hits.push(format!("{n}@[+{o:#x}]+{o2:#x}")); }
+                }
+            }
+        }
+    }
+    lua::push_str(l, &format!("ud={ud:#x};armies={};units={};hits={};raw={}", armies.len(), units.len(), hits.join(","), raw.join(",")));
+    1
+}
+
+fn parse_hex(s: &str) -> Option<usize> { usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok() }
+
+/// se_attr_peek("0x<addr>", len) -> "q0,q1,..." (hex qwords, len <= 0x800, rounded to 8). Read-only;
+/// "" when unreadable. Test RE only (armed probe required).
+unsafe extern "C" fn se_attr_peek(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let a = parse_hex(&lua::to_str(l, 1)).unwrap_or(0);
+    let n = ((api.tointeger)(l, 2) as usize).min(0x800) & !7;
+    let s = if PROBE_ARMED.load(Ordering::Relaxed) && a & 7 == 0 && n > 0 && readable(a, n) {
+        (0..n).step_by(8).map(|o| format!("{:x}", rq(a + o))).collect::<Vec<_>>().join(",")
+    } else { String::new() };
+    lua::push_str(l, &s);
+    1
+}
+
+/// se_attr_find("0x<addr>", len, "0x<value>") -> "+off,..." where the qword (or, for values below
+/// 2^32, the dword at 4-byte steps) equals value. len <= 0x4000. Read-only; armed probe required.
+unsafe extern "C" fn se_attr_find(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let a = parse_hex(&lua::to_str(l, 1)).unwrap_or(0);
+    let n = ((api.tointeger)(l, 2) as usize).min(0x4000) & !7;
+    let v = parse_hex(&lua::to_str(l, 3)).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    if PROBE_ARMED.load(Ordering::Relaxed) && a & 3 == 0 && n > 0 && readable(a, n) {
+        if v >> 32 == 0 {
+            for o in (0..n - 3).step_by(4) { if core::ptr::read_unaligned((a + o) as *const u32) as usize == v { out.push(format!("+{o:#x}")); } }
+        } else {
+            for o in (0..n - 7).step_by(8) { if rq(a + o) == v { out.push(format!("+{o:#x}")); } }
+        }
+    }
+    out.truncate(64);
+    lua::push_str(l, &out.join(","));
+    1
+}
+
+/// se_attr_armies() -> "<army>:<units seen>:<general>|..." the engine army pointers the probe saw.
+unsafe extern "C" fn se_attr_armies(l: *mut LuaState) -> c_int {
+    let g = PROBE.lock().unwrap_or_else(|p| p.into_inner());
+    let s: Vec<String> = g.iter().map(|a| format!("{:#x}:{}:{:#x}", a.army, a.units_seen, a.general)).collect();
+    let u = UNIT_SNAPS.lock().unwrap_or_else(|p| p.into_inner());
+    let us: Vec<String> = u.iter().map(|x| format!("{:#x}@{:#x}", x.unit, x.army)).collect();
+    lua::push_str(l, &format!("{}#{}", s.join("|"), us.join(",")));
+    1
+}
+
 /// Battle-side read-only natives (registered into battle globals too, see hook.rs).
 pub unsafe fn register_battle(l: *mut LuaState) {
+    lua::set_global_fn(l, "se_attr_ud", se_attr_ud);
+    lua::set_global_fn(l, "se_attr_peek", se_attr_peek);
+    lua::set_global_fn(l, "se_attr_find", se_attr_find);
+    lua::set_global_fn(l, "se_attr_armies", se_attr_armies);
+    lua::set_global_fn(l, "se_attr_bind_ptr", se_attr_bind_ptr);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
     lua::set_global_fn(l, "se_attr_units", se_attr_units);
     lua::set_global_fn(l, "se_attr_ledger", se_attr_ledger);
@@ -596,23 +739,51 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_probe_arm", se_attr_probe_arm);
 }
 
-/// OPEN RE: battle unit -> (force cqi, side, pos). Until it is found no grant is applied.
-unsafe fn unit_force(_unit: usize) -> Option<(u32, i32, i32)> { None }
+// ---- force grants in battle: army pointer -> granted bits (lock-free, read on hot paths) ----
+const BIND_SLOTS: usize = 16;
+static BIND_ARMY: [AtomicUsize; BIND_SLOTS] = [const { AtomicUsize::new(0) }; BIND_SLOTS];
+static BIND_BITS: [AtomicU64; BIND_SLOTS] = [const { AtomicU64::new(0) }; BIND_SLOTS];
 
-/// Bits granted to this unit's force (0 when none, or the link is unknown).
-unsafe fn apply_grants(unit: usize, st: usize) -> u64 {
-    let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
-    if g.is_empty() { return 0; }
-    let Some((cqi, side, pos)) = unit_force(unit) else { bump(&GRANT_NO_LINK); return 0 };
-    let mut bits = 0u64;
-    for e in g.iter() {
-        let force = e.cqi == cqi || (cqi == 0 && e.side == side && e.pos == pos);
-        // OPEN RE: retinue membership and unit class in battle; until then only "all" applies
-        if force && e.filter == Filter::All { bits |= 1u64 << e.bit; }
+/// Bits granted to this battle army (0 when it is not bound or has no grant).
+#[inline]
+fn army_grant_bits(army: usize) -> u64 {
+    for i in 0..BIND_SLOTS {
+        if BIND_ARMY[i].load(Ordering::Relaxed) == army { return BIND_BITS[i].load(Ordering::Relaxed); }
     }
-    if has(attrs(st), BIT_EXPENDABLE) { bits &= !(1u64 << ATTR_BITS[F_STEADY]); }
-    if bits != 0 { bump(&GRANT_UNITS); }
+    0
+}
+
+/// Bind a battle army to (side, pos) of the campaign battle: its bits are every stored grant with
+/// that side/pos and filter "all" (retinue / class filters are not resolved in battle yet).
+fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
+    let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
+    let bits = g.iter().filter(|e| e.side == side && e.pos == pos && e.filter == Filter::All).fold(0u64, |m, e| m | (1u64 << e.bit));
+    drop(g);
+    let slot = (0..BIND_SLOTS).find(|&i| BIND_ARMY[i].load(Ordering::Relaxed) == army)
+        .or_else(|| (0..BIND_SLOTS).find(|&i| BIND_ARMY[i].load(Ordering::Relaxed) == 0));
+    if let Some(i) = slot {
+        BIND_BITS[i].store(bits, Ordering::Relaxed);
+        BIND_ARMY[i].store(army, Ordering::Release);
+        if bits != 0 { bump(&GRANT_UNITS); }
+    } else { bump(&GRANT_NO_LINK); }
     bits
+}
+
+fn unbind_all() {
+    for i in 0..BIND_SLOTS { BIND_ARMY[i].store(0, Ordering::Relaxed); BIND_BITS[i].store(0, Ordering::Relaxed); }
+}
+
+/// TEST ONLY until the automatic army -> side/pos mapping exists: se_attr_bind_ptr("0x<army>", side, pos)
+/// -> bits as hex. Armed probe required; the army must be one the probe saw.
+unsafe extern "C" fn se_attr_bind_ptr(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let army = parse_hex(&lua::to_str(l, 1)).unwrap_or(0);
+    let side = (api.tointeger)(l, 2) as i32;
+    let pos = (api.tointeger)(l, 3) as i32;
+    let known = PROBE.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|a| a.army == army);
+    let s = if PROBE_ARMED.load(Ordering::Relaxed) && known { format!("{:#x}", bind_army(army, side, pos)) } else { "refused".into() };
+    lua::push_str(l, &s);
+    1
 }
 
 // --------------------------------------------------------------------------------------------
@@ -827,6 +998,9 @@ pub fn install(t: &Table) {
         } else if f == F_EXPENDABLE {
             // SAFETY: site bytes verified first.
             match unsafe { install_expendable(b) } { Ok(()) => "installed".into(), Err(e) => format!("inert: {e}") }
+        } else if f == F_OATH {
+            // SAFETY: all five call sites and their target verified before any write.
+            match unsafe { install_oath(b) } { Ok(()) => "installed (unbreakable test calls)".into(), Err(e) => format!("inert: {e}") }
         } else if crate::battlefix::morale_hooked() {
             "installed (battlefix morale detour)".into()
         } else {
@@ -937,6 +1111,7 @@ unsafe extern "C" fn se_attr_force_clear(l: *mut LuaState) -> c_int {
     PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     for x in SE_ATTR_MB_RING.iter().chain(SE_ATTR_EXP_RING.iter()) { x.store(0, Ordering::Relaxed); }
     LEDGER.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    unbind_all();
     UNIT_SNAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     SE_ATTR_FT_IDX.store(0, Ordering::Relaxed);
     (api.pushboolean)(l, 1);
