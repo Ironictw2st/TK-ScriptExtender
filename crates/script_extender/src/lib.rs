@@ -62,6 +62,7 @@ mod modsline;
 mod sepatches;
 mod siege;
 mod battlefix;
+mod attributes;
 mod status;
 
 static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
@@ -176,6 +177,7 @@ fn bootstrap() {
     crash::boot("siege");
     siege::install(&table);
     battlefix::install(&table);
+    attributes::install(&table);
     ainudge::install(&table);
     ainudge::install_equipment(&table);
     ainudge::install_court(&table);
