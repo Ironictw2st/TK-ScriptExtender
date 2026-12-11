@@ -81,7 +81,7 @@ function se.frontend.version()
 	return se.version()
 end
 -- se.frontend.has(feature) -> true when a creator native is present ("character_name", ...)
-local CREATOR_NATIVES = { character_name = "se_char_name_set", faction_name = "se_faction_name_set", faction_flag = "se_faction_flag_set", faction_colours = "se_faction_colours_set", custom_portraits = "se_custom_portrait_install", library = "se_library_save", library_hub = "se_library_open_folder", skill_trees = "se_skill_tree_set", custom_skill_trees = "se_custom_skill_tree_define", custom_item_look = "se_custom_item_look", ceo_effects = "se_ceo_fx_set", loc_text = "se_loc_set", character_art = "se_char_art2", character_age = "se_char_birth_get" }
+local CREATOR_NATIVES = { character_name = "se_char_name_set", faction_name = "se_faction_name_set", faction_flag = "se_faction_flag_set", faction_colours = "se_faction_colours_set", custom_portraits = "se_custom_portrait_install", library = "se_library_save", library_hub = "se_library_open_folder", skill_trees = "se_skill_tree_set", custom_skill_trees = "se_custom_skill_tree_define", custom_item_look = "se_custom_item_look", ceo_effects = "se_ceo_fx_set", ceo_effects_add = "se_ceo_fx_add", loc_text = "se_loc_set", character_art = "se_char_art2", character_age = "se_char_birth_get" }
 function se.frontend.has(feature)
 	-- Lua-side helpers: present when this module defines them (the DLL embeds the module)
 	if feature == "creator_reapply" then
@@ -1724,6 +1724,103 @@ function se.modify.ceo_effects(cqi, ceo_key, effects)
 	return se_ceo_fx_set(q:faction(), ceo, spec)
 end
 
+-- SE gate (segate, 10 Dec 2026). se.modify.ceo_effects_add(ceo_key, effects [, cqi]) -> ok, msg
+--   The CEO's stock (DB) effects plus `effects` ({ {effect=, scope=, value=}, ... }), for this game session. For
+--   190E CEO keys only (ironic_ / 190e_ prefixes; checked again in the DLL). The list belongs to the CEO's active
+--   node record, so one write covers every holder; it needs one holder now: `cqi` (a character holding it), else the
+--   first holder found (local faction first, then every faction's items and characters). Calling it again starts
+--   from the stock list again (no doubling). Not saved: call it at every first tick, and again when the first
+--   holder appears (nobody held it at the first tick). Single player only, like se.modify.ceo_effects.
+--   remove (optional, 10 Dec): a list of effect keys dropped from the stock list first (remove / replace);
+--   with remove given, effects may be nil or {} (remove only).
+function se.modify.ceo_effects_add(ceo_key, effects, cqi, remove)
+	local okn, err = need("se_ceo_fx_add")
+	if not okn then return false, err end
+	if creator_mp() then return false, "ceo_effects_add: single player only" end
+	local vanilla_ok = {   -- same list as GATE_VANILLA_CEOS (bundles.rs)
+		["3k_main_ceo_career_historical_yuan_shao"] = true,
+		["3k_main_ceo_career_historical_Hou_Cheng"] = true,
+		["3k_main_ceo_career_historical_gongsun_zan"] = true,
+		["3k_main_ceo_career_historical_xu_huang"] = true,
+		["3k_main_ceo_career_historical_xiahou_yuan"] = true,
+		["3k_main_ceo_career_historical_yu_jin"] = true,
+		["3k_dlc05_ceo_career_historical_gao_shun"] = true,
+		["3k_main_ceo_career_historical_xu_chu"] = true,
+		["3k_main_ceo_career_historical_zhang_yan_ironic"] = true,
+		["3k_main_ceo_career_historical_zhang_yan"] = true,
+		["3k_main_ceo_career_historical_lu_bu"] = true,
+		["3k_main_ceo_career_historical_ma_chao"] = true,
+		["3k_main_ancilliary_armour_lu_meng_unique_ironic_armour_unique"] = true,
+		["3k_main_ancillary_mount_red_hare"] = true,
+		["3k_main_ancillary_mount_shadow_runner"] = true,
+		["3k_main_ancillary_mount_dilu"] = true,
+	}
+	if type(ceo_key) ~= "string" or not (string.match(ceo_key, "^ironic_") or string.match(ceo_key, "^190e_") or vanilla_ok[ceo_key]) then
+		return false, "ceo_effects_add: not a 190E CEO key (ironic_ / 190e_) or an allowed vanilla key"
+	end
+	local drop = ""
+	if type(remove) == "table" then
+		for _, k in ipairs(remove) do
+			if type(k) ~= "string" or not string.match(k, "^[%w_]+$") then return false, "ceo_effects_add: remove needs effect keys" end
+			drop = drop .. (drop == "" and "" or ",") .. k
+		end
+	end
+	local spec, e0 = "", nil
+	if effects ~= nil and not (type(effects) == "table" and #effects == 0 and drop ~= "") then
+		spec, e0 = effect_spec(effects)
+		if not spec then return false, e0 end
+	end
+	if spec == "" and drop == "" then return false, "ceo_effects_add: nothing to add or remove" end
+	local cm = G("cm")
+	if not cm then return false, "no cm" end
+	local function find_in(mgr)
+		local found = nil
+		pcall(function()
+			local l = mgr:all_ceos()
+			for i = 0, l:num_items() - 1 do
+				if l:item_at(i):ceo_data_key() == ceo_key then found = l:item_at(i); return end
+			end
+		end)
+		return found
+	end
+	local function search_faction(f)
+		if is_null(f) then return nil end
+		local c = find_in(f:ceo_management())
+		if c then return f, c end
+		local fc, fq = nil, nil
+		pcall(function()
+			local cl = f:character_list()
+			for i = 0, cl:num_items() - 1 do
+				local ch = cl:item_at(i)
+				local x = find_in(ch:ceo_management())
+				if x then fc, fq = x, ch:faction(); return end
+			end
+		end)
+		if fc then return fq, fc end
+		return nil
+	end
+	local fac, ceo = nil, nil
+	if cqi ~= nil then
+		local q, e = se.character(cqi)
+		if not q then return false, e end
+		fac, ceo = q:faction(), find_in(q:ceo_management())
+		if not ceo then fac, ceo = search_faction(q:faction()) end
+	else
+		pcall(function() fac, ceo = search_faction(cm:query_local_faction(true)) end)
+		if not ceo then
+			pcall(function()
+				local fl = cm:query_model():world():faction_list()
+				for i = 0, fl:num_items() - 1 do
+					fac, ceo = search_faction(fl:item_at(i))
+					if ceo then return end
+				end
+			end)
+		end
+	end
+	if not ceo then return false, "ceo_effects_add: nobody holds " .. ceo_key .. " now" end
+	return se_ceo_fx_add(fac, ceo, spec, drop)
+end
+
 -- se.modify.effect_bundle_define(bundle_key, effects [, faction_key])
 --   Replaces the effect list of an EXISTING effect_bundles record for this game session. Every
 --   later stock apply_effect_bundle(bundle_key, ...) on any holder (faction, character, region,
@@ -1736,6 +1833,33 @@ function se.modify.effect_bundle_define(bundle_key, effects, faction_key)
 	return bundle_call("effect_bundle_define(" .. str(bundle_key) .. ")", "se_effect_bundle_define", faction_key, function(fac)
 		return se_effect_bundle_define(fac, bundle_key, spec)
 	end)
+end
+
+-- se.modify.effect_bundle_swap(bundle_key, remove, add [, faction_key]) -> ok, msg   (SE gate, 10 Dec)
+--   The bundle's STOCK effect list minus every entry whose effect key is in `remove` (a list of keys), plus `add`
+--   ({ {effect=, scope=, value=}, ... }, may be empty). Starts from the stock list every call (restore first), so it
+--   never doubles. Same rules as effect_bundle_define: session only, holders keep their old list until the bundle is
+--   removed and applied again.
+function se.modify.effect_bundle_swap(bundle_key, remove, add, faction_key)
+	local okn, err = need("se_effect_bundle_info")
+	if not okn then return false, err end
+	local drop = {}
+	for _, k in ipairs(type(remove) == "table" and remove or {}) do drop[k] = true end
+	pcall(se.modify.effect_bundle_restore, bundle_key, faction_key)
+	local info, e1 = se.query.effect_bundle(bundle_key, faction_key)
+	if not info then return false, "effect_bundle_swap: " .. str(e1) end
+	local list, n_drop = {}, 0
+	for eff, scope, val in string.gmatch(info.dump, "effect='([%w_]+)' scope='([%w_]+)' value=([%-%d%.eE+]+)") do
+		if drop[eff] then n_drop = n_drop + 1
+		else list[#list + 1] = { effect = eff, scope = scope, value = tonumber(val) } end
+	end
+	if #list + n_drop ~= info.count then
+		return false, "effect_bundle_swap: read " .. (#list + n_drop) .. " of " .. info.count .. " stock entries; refusing"
+	end
+	for _, row in ipairs(type(add) == "table" and add or {}) do list[#list + 1] = row end
+	if #list == 0 then return false, "effect_bundle_swap: no effects left" end
+	local ok, msg = se.modify.effect_bundle_define(bundle_key, list, faction_key)
+	return ok, "removed " .. n_drop .. ", added " .. #(type(add) == "table" and add or {}) .. ": " .. str(msg)
 end
 
 -- se.modify.effect_bundle_restore(bundle_key [, faction_key]) : stock effect list back.

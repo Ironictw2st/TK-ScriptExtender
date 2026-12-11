@@ -85,6 +85,7 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_effect_bundle_apply_custom", se_effect_bundle_apply_custom);
     lua::set_global_fn(l, "se_ceo_fx_info", se_ceo_fx_info);
     lua::set_global_fn(l, "se_ceo_fx_set", se_ceo_fx_set);
+    lua::set_global_fn(l, "se_ceo_fx_add", se_ceo_fx_add);
     lua::set_global_fn(l, "se_ceo_fx_restore", se_ceo_fx_restore);
 }
 
@@ -534,6 +535,97 @@ unsafe extern "C" fn se_ceo_fx_set(l: *mut LuaState) -> c_int {
     match r {
         Ok(s) => { log!("se_ceo_fx_set: {s}"); (api.pushboolean)(l, 1); lua::push_str(l, &s); 2 }
         Err(e) => { log!("se_ceo_fx_set: {e}"); (api.pushboolean)(l, 0); lua::push_str(l, &e); 2 }
+    }
+}
+
+/// SE gate (segate, 10 Dec 2026): CEO keys the gate may ADD effects to. 190E-owned keys only (never vanilla `3k_`
+/// keys): "ironic_..." and "190e_..." prefixes.
+fn gate_ceo_key(key: &str) -> bool {
+    key.len() <= 160 && (key.starts_with("ironic_") || key.starts_with("190e_") || GATE_VANILLA_CEOS.contains(&key))
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Vanilla CEO keys 190E may change (remove / replace an effect, user 10 Dec). Exact keys only, never a prefix:
+/// adding one is a DLL change on purpose.
+const GATE_VANILLA_CEOS: &[&str] = &[
+    "3k_main_ceo_career_historical_yuan_shao",                      // 4th retinue (captainslot)
+    "3k_main_ceo_career_historical_Hou_Cheng",                      // range -> time
+    "3k_main_ceo_career_historical_gongsun_zan",                    // loot income -> time
+    "3k_main_ceo_career_historical_xu_huang",                       // movement 30 -> 20 + time
+    "3k_main_ceo_career_historical_xiahou_yuan",                    // attack morale -> time
+    "3k_main_ceo_career_historical_yu_jin",                         // siege escalation -> Steady Ranks
+    "3k_dlc05_ceo_career_historical_gao_shun",                      // upkeep -> Steady Ranks (dlc05 only: mtu one is Zhang Xun's)
+    "3k_main_ceo_career_historical_xu_chu",                         // enemy morale -> Oathbound
+    "3k_main_ceo_career_historical_zhang_yan_ironic",                   // 190E Zhang Yan (same man): Mountain Born display line
+    "3k_main_ceo_career_historical_zhang_yan",                      // Mountain Born display line
+    "3k_main_ceo_career_historical_lu_bu",                          // enemy-territory morale -> Unstoppable Advance
+    "3k_main_ceo_career_historical_ma_chao",                        // shock cav armour -> Irresistible
+    "3k_main_ancilliary_armour_lu_meng_unique_ironic_armour_unique",// Steady Ranks display line
+    "3k_main_ancillary_mount_red_hare",                             // add time
+    "3k_main_ancillary_mount_shadow_runner",                        // add time
+    "3k_main_ancillary_mount_dilu",                                 // add time
+];
+
+/// se_ceo_fx_add(q_faction, q_ceo, "effect|scope|value;..." [, "effect_key,effect_key"]) -> ok, msg
+/// SE gate: the CEO's STOCK effects (as loaded from the DB) minus the stock entries whose effect key is in the
+/// optional 4th argument (remove / replace, 10 Dec), followed by the given ones (the add spec may be empty). Calling it again in the same
+/// session starts from the stock list again, so a second load never doubles the extra effects. The list belongs to
+/// the CEO's active node record: every holder of that node sees it (and every CEO that shares that effect list).
+unsafe extern "C" fn se_ceo_fx_add(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let spec = lua::to_str(l, 3);
+    let mut probe = String::new();
+    let r: Result<String, String> = (|| {
+        let e = ENGINE.get().ok_or("engine table missing")?;
+        let (_, db) = db_of(e, l, 1)?;
+        let inst = ceo_instance(l, 2, "", &mut probe)?;
+        let key = ceo_key_of(inst);
+        if !gate_ceo_key(&key) { return Err(format!("'{key}' is not a 190E CEO key (ironic_ / 190e_) or an allowed vanilla key; refusing")); }
+        let list = ceo_list(inst)?;
+        let extra = if spec.trim().is_empty() { Vec::new() } else { parse_spec(e, db, &spec)? };
+        let drop_csv = lua::to_str(l, 4);
+        let drop: Vec<&str> = drop_csv.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
+        if extra.is_empty() && drop.is_empty() { return Err("nothing to add or remove".into()); }
+        // the stock list: the saved original when this list was rewritten before, else the current one
+        let orig = CEOFX_ORIG.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&list).copied()));
+        let (_, scount, sdata) = orig.unwrap_or((rd(list), rd(list + 4), rq(list + 8)));
+        if scount > 256 || (scount > 0 && !readable(sdata, scount as usize * CEOFX_ENTRY)) {
+            return Err(format!("stock list of '{key}' is not sane (count {scount}, data {sdata:#x})"));
+        }
+        let mut fx: Vec<(usize, usize, f32)> = Vec::new();
+        for i in 0..scount as usize {
+            let en = sdata + i * CEOFX_ENTRY;
+            let (er, sr, v) = (rq(en), rq(en + 8), rf(en + 0x10));
+            if er == 0 || sr == 0 || !readable(er, 0x60) || !readable(sr, 0x20) || !v.is_finite() {
+                return Err(format!("stock entry {i} of '{key}' is not an effect entry; refusing"));
+            }
+            if drop.iter().any(|k| *k == record_key(er)) { continue; }
+            fx.push((er, sr, v));
+        }
+        let removed = scount as usize - fx.len();
+        fx.extend(extra.iter().copied());
+        if fx.is_empty() { return Err(format!("'{key}' would have no effects left; refusing")); }
+        if fx.len() > MAX_EFFECTS { return Err(format!("more than {MAX_EFFECTS} effects")); }
+        let bytes = fx.len() * CEOFX_ENTRY;
+        let data = (e.alloc)(bytes, 0) as usize;
+        if data == 0 { return Err("engine allocator returned null".into()); }
+        core::ptr::write_bytes(data as *mut u8, 0, bytes);
+        for (i, (er, sr, v)) in fx.iter().enumerate() {
+            let mut tmp = [0u8; 0x30];
+            (e.entry_ctor)(tmp.as_mut_ptr() as *mut c_void, *er as *mut c_void, *sr as *mut c_void, *v);
+            core::ptr::copy_nonoverlapping(tmp.as_ptr(), (data + i * CEOFX_ENTRY) as *mut u8, CEOFX_ENTRY);
+        }
+        if let Ok(mut g) = CEOFX_ORIG.lock() {
+            g.get_or_insert_with(HashMap::new).entry(list).or_insert((rd(list), rd(list + 4), rq(list + 8)));
+        }
+        core::ptr::write_unaligned((list + 8) as *mut usize, data);
+        core::ptr::write_unaligned(list as *mut u32, fx.len() as u32);
+        core::ptr::write_unaligned((list + 4) as *mut u32, fx.len() as u32);
+        Ok(format!("'{key}': {scount} stock - {removed} removed + {} added\n{}", extra.len(), ceo_list_dump(list)))
+    })();
+    match r {
+        Ok(s) => { log!("se_ceo_fx_add: {s}"); (api.pushboolean)(l, 1); lua::push_str(l, &s); 2 }
+        Err(e) => { log!("se_ceo_fx_add: {e}"); (api.pushboolean)(l, 0); lua::push_str(l, &e); 2 }
     }
 }
 

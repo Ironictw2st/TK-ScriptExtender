@@ -2021,6 +2021,17 @@ new values at its next recompute; unequip and equip the item once to apply them 
 player only. Since 0.49 (creator.26). Natives: `se_ceo_fx_set(q_faction, q_ceo, spec)`,
 `se_ceo_fx_info(q_faction, q_ceo)` (dump), `se_ceo_fx_restore(q_faction, q_ceo)`.
 
+##### `se.modify.ceo_effects_add(ceo_key, effects [, cqi]) -> ok, message` (SE gate, unreleased)
+
+The CEO's stock effects (as loaded from the database) **plus** `effects`, for this game session. Used for effects
+that only work with the extender: the pack ships the effect records but not the CEO -> effect link, and the mod
+adds the link here at every first tick, so without the extender the CEO shows only its stock effects. 190E CEO keys
+only (`ironic_` / `190e_` prefixes, checked again in the DLL). One write covers every holder (the list belongs to
+the CEO's active node, and to any other CEO that shares that effect list). It needs one holder at the time of the
+call: `cqi`, else the first one found. A CEO nobody holds yet: call it again when it is first added. Calling it again
+starts from the stock list (no doubling). Single player only. Native `se_ceo_fx_add(q_faction, q_ceo, spec)`;
+`se_ceo_fx_restore` puts the stock list back. Capability `se.frontend.has("ceo_effects_add")`.
+
 #### `se.creator.reapply(config) -> { applied = n, failed = { "step key: reason", ... } }`
 
 One call at every first tick (and once after creating the character) for everything in the "yes"
