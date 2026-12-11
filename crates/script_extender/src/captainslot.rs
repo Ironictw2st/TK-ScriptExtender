@@ -59,8 +59,14 @@ const RVA_CAI_SITE_A: usize = 0x1ce7076; // fn 0x141ce6700: `call ret3; cmp r14d
 const RVA_CAI_SITE_B: usize = 0x1ce8040; // fn 0x141ce77a0: `call ret3; cmp r15d,eax; jae` (planner object = arg4 [rbp+0xf8])
 const RVA_CAI_CAP: usize = 0x1e3df20;    // `cmp qword [rcx+0x1d0],0; jne ret3; xor eax,eax; ret` (5 callers in the planner)
 const RVA_RET3: usize = 0x3ac8e0;
+// Army-panel CTD fix (11 Dec): the UI context fn 0x14300ae00 follows a unit's leader link to a character and passes
+// 0x141a53cd0(ch) (the character's army object) to 0x1417d88f0, which cannot take null. A general killed while his
+// 4-group army is selected has no army object yet still a leader link -> null+0x80. The tail 0x14300af21..af57 is
+// rewritten to check that object and take the function's own "no value" exit (0x14300aed4) when it is null.
+const RVA_UI_ARMY_TAIL: usize = 0x300af21;
+const UI_ARMY_TAIL_LEN: usize = 0x37;
 
-const SIGS: [(&str, usize, [u8; 24]); 14] = [
+const SIGS: [(&str, usize, [u8; 24]); 15] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -75,7 +81,27 @@ const SIGS: [(&str, usize, [u8; 24]); 14] = [
     ("cai_site_a", RVA_CAI_SITE_A, hex24("e865586cfe443bf00f833e0100004585e40f843501000041")),
     ("cai_site_b", RVA_CAI_SITE_B, hex24("e89b486cfe443bf80f83550100004585f60f844c01000041")),
     ("cai_cap", RVA_CAI_CAP, hex24("4883b9d0010000000f85b2e956fe33c0c3cccccccccccccc")),
+    ("ui_army_tail", RVA_UI_ARMY_TAIL, hex24("488b4708488b4840e8329aa2fe488b88d00b00004885c974")),
 ];
+
+/// The new tail of 0x14300ae00 at `site` (= base + RVA_UI_ARMY_TAIL), 0x37 bytes. On entry rcx = the unit's leader
+/// link (checked non-null, [link] non-null by the code before it).
+pub(crate) fn build_ui_army_tail(site: usize, b: usize) -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    let rel32 = |at: usize, to: usize| ((to as i64 - (at as i64 + 5)) as i32).to_le_bytes();
+    let rel8 = |at: usize, to: usize| { let d = to as i64 - (at as i64 + 2); assert!((-128..=127).contains(&d)); d as i8 as u8 };
+    c.extend_from_slice(&[0x48, 0x8b, 0x09]);                                   // mov rcx,[rcx]   ch
+    let at = site + c.len(); c.push(0xe8); c.extend_from_slice(&rel32(at, b + 0x1a53cd0)); // call army_of(ch)
+    c.extend_from_slice(&[0x48, 0x85, 0xc0]);                                   // test rax,rax
+    let at = site + c.len(); c.push(0x74); c.push(rel8(at, b + 0x300aed4));     // je no-value exit
+    c.extend_from_slice(&[0x48, 0x8b, 0xc8]);                                   // mov rcx,rax
+    let at = site + c.len(); c.push(0xe8); c.extend_from_slice(&rel32(at, b + 0x17d88f0)); // call 0x1417d88f0
+    c.extend_from_slice(&[0x4c, 0x8b, 0xc5]);                                   // mov r8,rbp
+    c.extend_from_slice(&[0x48, 0x8b, 0xd0]);                                   // mov rdx,rax
+    let at = site + c.len(); c.push(0xeb); c.push(rel8(at, b + 0x300aecc));     // jmp 0x14300aecc
+    c.resize(UI_ARMY_TAIL_LEN, 0xcc);
+    c
+}
 
 const fn hex24(s: &str) -> [u8; 24] {
     let b = s.as_bytes();
@@ -656,12 +682,13 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
         v.extend_from_slice(&((stub as i64 - (site as i64 + 5)) as i32).to_le_bytes());
         v
     };
-    let patches: [(&'static str, usize, Vec<u8>); 5] = [
+    let patches: [(&'static str, usize, Vec<u8>); 6] = [
         ("captain_add_char_imm", b + RVA_ADD_CHAR_IMM, vec![0x04]),
         ("captain_ui_appoint", b + RVA_B1, jmp(b + RVA_B1, b1_stub, 10)),
         ("captain_unit_loop", b + RVA_U3, jmp(b + RVA_U3, u3_stub, 21)),
         ("captain_cai_site_a", b + RVA_CAI_SITE_A, call(b + RVA_CAI_SITE_A, a_stub)),
         ("captain_cai_site_b", b + RVA_CAI_SITE_B, call(b + RVA_CAI_SITE_B, b_stub)),
+        ("captain_ui_army_guard", b + RVA_UI_ARMY_TAIL, build_ui_army_tail(b + RVA_UI_ARMY_TAIL, b)),
     ];
     for (name, at, bytes) in patches.iter() {
         if let Err(e) = crate::engineguard::write_code_for(name, KEY, *at, bytes) {
@@ -684,7 +711,7 @@ pub fn install(t: &Table) {
         Ok(()) => {
             INSTALLED.store(true, Ordering::SeqCst);
             let _ = STATE.set("installed".into());
-            log!("captain retinue installed: 9 detours + 5 code patches (inert until the gate is set)");
+            log!("captain retinue installed: 9 detours + 6 code patches (inert until the gate is set)");
         }
         Err(e) => {
             let _ = STATE.set(format!("not installed: {e}"));
@@ -869,6 +896,18 @@ mod tests {
     fn abs_target(s: &[u8], at: usize) -> u64 {
         assert_eq!(&s[at..at + 6], &[0xff, 0x25, 0, 0, 0, 0]);
         u64::from_le_bytes(s[at + 6..at + 14].try_into().unwrap())
+    }
+
+    #[test]
+    fn ui_army_tail_matches_offline_patch() {
+        // bytes checked against Three_Kingdoms.exe with capstone (11 Dec): no jump into the range, ends in jmp aecc
+        let b = 0x140000000usize;
+        let s = build_ui_army_tail(b + RVA_UI_ARMY_TAIL, b);
+        assert_eq!(s.len(), UI_ARMY_TAIL_LEN);
+        let want = "488b09e8a78da4fe4885c074a6488bc8e8bad97cfe4c8bc5488bd0eb8e";
+        let hex: String = s[..29].iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, want);
+        assert!(s[29..].iter().all(|&x| x == 0xcc));
     }
 
     #[test]
