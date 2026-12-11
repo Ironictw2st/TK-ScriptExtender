@@ -89,6 +89,7 @@ const DIAG_EVERY: u64 = 200;
 static ORIG_DRAIN: AtomicUsize = AtomicUsize::new(0);
 static DRAIN_CALLS: AtomicU64 = AtomicU64::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static LAST_SCAN_B: AtomicUsize = AtomicUsize::new(0);
 
 pub fn diag_enabled() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -104,7 +105,7 @@ fn rel(v: usize) -> String {
     if v >= b && v < b + 0x600_0000 { format!("exe+{:#x}", v - b) } else { format!("{v:#x}") }
 }
 
-unsafe fn diag_dump(alliance: usize) {
+unsafe fn diag_dump(alliance: usize, n: u64) {
     let Some(b) = rq(alliance + 8).and_then(|x| rq(x + 0x400)).and_then(|x| rq(x + 0x150)) else { return };
     let n_all = rd(b + 0x14c).unwrap_or(0);
     let mut s = format!("victory diag: B={b:#x} state={:?} alliances={n_all}", rd(b + 0x28));
@@ -131,6 +132,36 @@ unsafe fn diag_dump(alliance: usize) {
         }
     }
     crate::log!("{m}");
+    // vectors {u32 cap, u32 count, ptr} anywhere in B[0..0x1c00] with 2..=200 entries whose first element is
+    // an object with an exe vtable: log once per battle (count, first 3 element vtables, their +0x5c/+0x60)
+    if LAST_SCAN_B.swap(b, Ordering::Relaxed) != b || n % (DIAG_EVERY * 10) == 0 {
+        let img = BASE.load(Ordering::Relaxed);
+        let in_img = |v: usize| v >= img && v < img + 0x600_0000;
+        for off in (0..0x1c00usize).step_by(8) {
+            let (Some(cc), Some(p)) = (rq(b + off), rq(b + off + 8)) else { continue };
+            let (cap, cnt) = ((cc & 0xffff_ffff) as u32, (cc >> 32) as u32);
+            if !(2..=200).contains(&cnt) || cap < cnt || p < 0x10000 || p > 0x7fff_ffff_ffff { continue }
+            let Some(e0) = rq(p) else { continue };
+            if !rq(e0).is_some_and(in_img) { continue }
+            let mut l = format!("victory diag: vec B+{off:#x} n={cnt}");
+            for i in 0..cnt.min(3) as usize {
+                let Some(e) = rq(p + i * 8) else { break };
+                l += &format!(" [{i}] vt={} 5c={:?} 60={:?} a8={}", rel(rq(e).unwrap_or(0)),
+                    rd(e + 0x5c).map(|x| x as i32), rd(e + 0x60).map(|x| x as i32), rel(rq(e + 0xa8).unwrap_or(0)));
+            }
+            crate::log!("{l}");
+        }
+    }
+    // capture-location list B+0x1b10 (found 11 Dec): every element's owner/holder each dump
+    if let (Some(cc), Some(p)) = (rq(b + 0x1b10), rq(b + 0x1b18)) {
+        let cnt = ((cc >> 32) as u32).min(64) as usize;
+        let mut l = format!("victory diag: locs n={cnt}");
+        for i in 0..cnt {
+            let Some(e) = rq(p + i * 8) else { break };
+            l += &format!(" {i}:{:?}/{:?}", rd(e + 0x5c).map(|x| x as i32), rd(e + 0x60).map(|x| x as i32));
+        }
+        crate::log!("{l}");
+    }
     // victory slot: the location's own fields (holder +0x5c/+0x60, type record +0xa8)
     if let Some(v) = rq(b + 0x1ae8).filter(|&v| v != 0) {
         crate::log!("victory diag: vslot={v:#x} vt={} +0x5c={:?} +0x60={:?} +0xa8={}",
@@ -142,7 +173,7 @@ unsafe extern "C" fn drain_wrap(alliance: P) {
     let orig: unsafe extern "C" fn(P) = core::mem::transmute(ORIG_DRAIN.load(Ordering::Relaxed));
     orig(alliance);
     let n = DRAIN_CALLS.fetch_add(1, Ordering::Relaxed);
-    if n % DIAG_EVERY == 0 && !alliance.is_null() { diag_dump(alliance as usize); }
+    if n % DIAG_EVERY == 0 && !alliance.is_null() { diag_dump(alliance as usize, n); }
 }
 
 unsafe fn install_diag(b: usize) -> Result<(), String> {
