@@ -297,7 +297,8 @@ pub fn bar_enabled() -> bool {
     *C.get_or_init(|| crate::build::config_value("victory_points_bar").as_deref() != Some("0"))
 }
 
-const REC_STRIDE: usize = 0x140; // capture_point_types record size (capture_point -> tower rows 0x140 apart)
+// capture_point -> tower records were 0x140 apart in both runs; row order unknown, so scan 8-byte steps nearby
+const REC_SCAN: i64 = 0x1800;
 
 unsafe fn rec_key(rec: usize) -> Option<String> {
     let raw = crate::engineguard::bytes_at::<16>(rec + 8)?;
@@ -306,13 +307,13 @@ unsafe fn rec_key(rec: usize) -> Option<String> {
 
 unsafe fn make_victory_type(loc: usize) {
     let Some(own) = rq(loc + 0xa8) else { return };
-    for k in -24i64..=24 {
-        let r = (own as i64 + k * REC_STRIDE as i64) as usize;
+    for k in (-REC_SCAN / 8)..=(REC_SCAN / 8) {
+        let r = (own as i64 + k * 8) as usize;
         // same record layout: same first qword (record vtable) as our own record
         if rq(r) != rq(own) { continue; }
         if rec_key(r).as_deref() == Some("victory") {
             if crate::engineguard::bytes_at::<8>(loc + 0xa8).is_some() { core::ptr::write_volatile((loc + 0xa8) as *mut usize, r); }
-            log!("victory: town point {loc:#x} type capture_point -> victory (record {r:#x}, row {k:+})");
+            log!("victory: town point {loc:#x} type capture_point -> victory (record {r:#x}, step {k:+} x8)");
             return;
         }
     }
