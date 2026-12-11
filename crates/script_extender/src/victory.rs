@@ -30,6 +30,8 @@ const WALLED_RVA: usize = 0x1b22f10;
 static ORIG: AtomicUsize = AtomicUsize::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static FORCED: AtomicU64 = AtomicU64::new(0);
+/// last campaign setup check forced an unwalled settlement (consumed by the first tick of the next battle)
+static PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static STATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// cfg read once: installed this session? (default off)
@@ -43,6 +45,7 @@ unsafe extern "C" fn walled_for_vp(settlement: P) -> u8 {
     let orig: unsafe extern "C" fn(P) -> u8 = core::mem::transmute(ORIG.load(Ordering::Relaxed));
     let r = orig(settlement);
     if n < 32 { log!("victory: setup walled check settlement={:p} walled={}", settlement, r); }
+    PENDING.store(r == 0, Ordering::Relaxed);
     if r != 0 { return 1; }
     FORCED.fetch_add(1, Ordering::Relaxed);
     1
@@ -191,8 +194,9 @@ unsafe fn diag_dump(alliance: usize, n: u64) {
 unsafe extern "C" fn drain_wrap(alliance: P) {
     let orig: unsafe extern "C" fn(P) = core::mem::transmute(ORIG_DRAIN.load(Ordering::Relaxed));
     orig(alliance);
+    if cfg_enabled() && !alliance.is_null() { vp_tick(alliance as usize); }
     let n = DRAIN_CALLS.fetch_add(1, Ordering::Relaxed);
-    if n % DIAG_EVERY == 0 && !alliance.is_null() { diag_dump(alliance as usize, n); }
+    if diag_enabled() && n % DIAG_EVERY == 0 && !alliance.is_null() { diag_dump(alliance as usize, n); }
 }
 
 unsafe fn install_diag(b: usize) -> Result<(), String> {
@@ -219,10 +223,10 @@ unsafe fn install_diag(b: usize) -> Result<(), String> {
 
 pub fn install(t: &crate::addrs::Table) {
     BASE.store(t.base(), Ordering::Relaxed);
-    if diag_enabled() {
+    if diag_enabled() || cfg_enabled() {
         // SAFETY: anchor verified first; written with the other threads frozen.
         let d = match unsafe { install_diag(t.base()) } { Ok(()) => "installed".to_string(), Err(e) => format!("inert: {e}") };
-        log!("victory points diag: {d}");
+        log!("victory points tick hook: {d}");
     }
     let state = if !cfg_enabled() {
         format!("off ({KEY} is not 1)")
@@ -241,6 +245,89 @@ pub fn install(t: &crate::addrs::Table) {
 pub fn info() -> String {
     format!("{}|calls={}|forced={}", STATE.get().map(String::as_str).unwrap_or("not run"),
         CALLS.load(Ordering::Relaxed), FORCED.load(Ordering::Relaxed))
+}
+
+// --------------------------------------------------------------------------------------------
+// H2/H3 live: runs after the engine's per-alliance drain, once per battle tick.
+// --------------------------------------------------------------------------------------------
+
+const TICK_MS_RVA: usize = 0x3c12c98; // u32 ms per battle tick (the drain's period = 1000 / this)
+const HOLD_MS: u32 = 300_000;
+
+struct Live {
+    b: usize, active: bool, loc: usize, attacker: i32, defender: i32, orig_tw: i32,
+    start_tickets: u32, last_tick: u32, last_holder: i32, timer: HoldTimer, won: bool,
+}
+static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
+
+/// CA short string: 16 inline bytes, last byte 0x80 | len when inline.
+pub fn short_key(raw: &[u8; 16]) -> Option<&str> {
+    let tag = raw[15];
+    if tag & 0x80 == 0 { return None; }
+    let len = (tag & 0x7f) as usize;
+    if len > 15 { return None; }
+    core::str::from_utf8(&raw[..len]).ok()
+}
+
+/// Defender tickets shown as the countdown: the starting value scaled by the time left (rounded up).
+pub fn scaled_tickets(start: u32, t: &HoldTimer) -> u32 {
+    let left = (t.need_ms - t.held_ms) as u64;
+    ((start as u64 * left).div_ceil(t.need_ms as u64)) as u32
+}
+
+unsafe fn town_point(b: usize) -> Option<usize> {
+    let cnt = (rq(b + 0x1b10)? >> 32) as usize;
+    let arr = rq(b + 0x1b18)?;
+    for i in 0..cnt.min(256) {
+        let e = rq(arr + i * 8)?;
+        let rec = rq(e + 0xa8)?;
+        let raw = crate::engineguard::bytes_at::<16>(rec + 8)?;
+        if short_key(&raw) == Some("capture_point") { return Some(e); }
+    }
+    None
+}
+
+unsafe fn wd(p: usize, v: u32) {
+    if crate::engineguard::bytes_at::<4>(p).is_some() { core::ptr::write_volatile(p as *mut u32, v); }
+}
+
+unsafe fn vp_tick(alliance: usize) {
+    let Some(ctx) = rq(alliance + 8).and_then(|x| rq(x + 0x400)) else { return };
+    let Some(b) = rq(ctx + 0x150) else { return };
+    let Ok(mut g) = LIVE.lock() else { return };
+    if g.as_ref().map(|l| l.b) != Some(b) {
+        let pending = PENDING.swap(false, Ordering::Relaxed);
+        let timer = rq(b + 0x10);
+        let orig_tw = timer.and_then(|t| rd(t + 0xe0)).map(|v| v as i32).unwrap_or(-1);
+        let loc = if pending { town_point(b) } else { None };
+        let defender = orig_tw;
+        let attacker = if defender == 1 { 0 } else { 1 };
+        let start = rq(b + 0x150).and_then(|arr| rq(arr + defender.max(0) as usize * 8)).and_then(|a| rd(a + 0xb4)).unwrap_or(0);
+        let active = pending && loc.is_some() && (0..=1).contains(&defender) && start > 0;
+        log!("victory: battle {b:#x} active={active} (unwalled setup={pending}, town point={:?}, defender={defender}, tickets={start})", loc.map(|l| l as *const u8));
+        *g = Some(Live { b, active, loc: loc.unwrap_or(0), attacker, defender, orig_tw, start_tickets: start,
+            last_tick: rd(ctx + 0xa4).unwrap_or(0), last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });
+    }
+    let Some(l) = g.as_mut() else { return };
+    if !l.active || l.won || rd(b + 0x28) != Some(7) { return; }
+    let Some(tick) = rd(ctx + 0xa4) else { return };
+    if tick == l.last_tick { return; }
+    let tick_ms = rd(BASE.load(Ordering::Relaxed) + TICK_MS_RVA).filter(|&m| (1..=1000).contains(&m)).unwrap_or(100);
+    let dt = tick.wrapping_sub(l.last_tick).saturating_mul(tick_ms).min(1000);
+    l.last_tick = tick;
+    let Some(h) = rd(l.loc + 0x60).map(|v| v as i32) else { return };
+    let holder = if h == l.attacker { Holder::Attacker } else if h == l.defender { Holder::Defender } else { Holder::Nobody };
+    if h != l.last_holder { log!("victory: town point holder {} -> {h} (tick {tick})", l.last_holder); l.last_holder = h; }
+    let verdict = l.timer.step(holder, dt);
+    let Some(def) = rq(b + 0x150).and_then(|arr| rq(arr + l.defender as usize * 8)) else { return };
+    // countdown = defender ticket bar (engine HUD), 0 = the engine's own ticket defeat
+    wd(def + 0xb4, if verdict == Verdict::AttackerWins { 0 } else { scaled_tickets(l.start_tickets, &l.timer) });
+    // H3: the holder wins at timeout; nobody holding = the vanilla winner
+    if let Some(t) = rq(b + 0x10) {
+        let tw = match timeout_winner(holder) { Some(Holder::Attacker) => l.attacker, Some(Holder::Defender) => l.defender, _ => l.orig_tw };
+        wd(t + 0xe0, tw as u32);
+    }
+    if verdict == Verdict::AttackerWins { l.won = true; log!("victory: attacker held the town point {} s: defender tickets -> 0", HOLD_MS / 1000); }
 }
 
 // --------------------------------------------------------------------------------------------
@@ -299,6 +386,25 @@ mod tests {
             t.step(h, 100);
             assert_eq!(t.tickets_left(), 300, "{h:?} must reset");
         }
+    }
+    #[test]
+    fn short_key_parses_inline() {
+        let mut r = [0u8; 16];
+        r[..13].copy_from_slice(b"capture_point"); r[15] = 0x8d;
+        assert_eq!(short_key(&r), Some("capture_point"));
+        let mut t = [0u8; 16];
+        t[..5].copy_from_slice(b"tower"); t[15] = 0x85;
+        assert_eq!(short_key(&t), Some("tower"));
+        assert_eq!(short_key(&[0u8; 16]), None);
+    }
+    #[test]
+    fn countdown_scales_tickets() {
+        let mut t = HoldTimer::new(300_000);
+        assert_eq!(scaled_tickets(200, &t), 200);
+        for _ in 0..1500 { t.step(Holder::Attacker, 100); }
+        assert_eq!(scaled_tickets(200, &t), 100);
+        t.step(Holder::Nobody, 100);
+        assert_eq!(scaled_tickets(200, &t), 200);
     }
     #[test]
     fn timeout_rule() {
