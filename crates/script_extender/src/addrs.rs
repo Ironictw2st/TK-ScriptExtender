@@ -273,6 +273,9 @@ const ENTRIES: &[(&str, usize, [u8; 8])] = &[
     ("tech_table", 0x98abf0, [0x40, 0x53, 0x56, 0x48, 0x81, 0xec, 0xf8, 0x00]),
     ("tech_lookup", 0x19cc4b0, [0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c]),
     ("tech_research_tick", 0x19d19a0, [0x40, 0x55, 0x53, 0x56, 0x41, 0x56, 0x41, 0x57]),
+    // persistent retinue slot vf[0x40]: set the slot's land_units record (+0x58), tell the linked
+    // military-force slot, post to the model change list (FUN_141949ee0; captainslot 11 Dec)
+    ("slot_set_record", 0x1949ee0, [0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x8b]),
 ];
 
 /// Vtables live in .rdata and hold relocated pointers, so they are verified by the RVA of
@@ -282,6 +285,11 @@ const VTABLES: &[(&str, usize, usize)] = &[
     ("recruit_iface_vtable", 0x349c270, 0x18fd850),
     // recruitment item built by the interface's item-list virtual
     ("recruit_item_vtable", 0x349c220, 0x18fd920),
+    // PERSISTENT_RETINUE_SLOT (0x88 bytes, built by FUN_1418dc8b0 / FUN_1418dca80)
+    ("persistent_slot_vtable", 0x349c300, 0x18fd7c0),
+    // sibling slot class (built by FUN_1418db920 / dbc40 / dbe10); captain (mercenary) slots use it.
+    // Same vf[0x40]/[0x48]/[0x50] as above (t18, 11 Dec).
+    ("persistent_slot_vtable_b", 0x349c390, 0x18fde10),
     // campaign UNIT (read live from a QUERY_UNIT script object: *(obj+0x18))
     ("unit_vtable", 0x346e000, 0x148f400),
     // DilemmaChoiceMadeEvent (built on the stack by FUN_14144c680; slot 2 returns its name)

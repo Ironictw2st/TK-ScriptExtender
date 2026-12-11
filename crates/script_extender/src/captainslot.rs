@@ -52,8 +52,21 @@ const RVA_U3: usize = 0x14227e8;
 const RVA_HOLDER_VT: usize = 0x34601c8;
 /// MILITARY_FORCE vtable (siege.rs FORCE_VT_RVA)
 const RVA_FORCE_VT: usize = 0x3460298;
+// CAI retinue planner (11 Dec): the AI's group cap is a shared `mov eax,3; ret` stub (0x1403ac8e0, folded; many
+// unrelated callers, so never patched). Its three AI uses are hooked instead. Sites found by Alex Zhao's
+// z_alex_army_limit (Workshop 3830173981); our own hooks, none of his code.
+const RVA_CAI_SITE_A: usize = 0x1ce7076; // fn 0x141ce6700: `call ret3; cmp r14d,eax; jae` (planner object = arg5 [rbp+0xf0])
+const RVA_CAI_SITE_B: usize = 0x1ce8040; // fn 0x141ce77a0: `call ret3; cmp r15d,eax; jae` (planner object = arg4 [rbp+0xf8])
+const RVA_CAI_CAP: usize = 0x1e3df20;    // `cmp qword [rcx+0x1d0],0; jne ret3; xor eax,eax; ret` (5 callers in the planner)
+const RVA_RET3: usize = 0x3ac8e0;
+// Army-panel CTD fix (11 Dec): the UI context fn 0x14300ae00 follows a unit's leader link to a character and passes
+// 0x141a53cd0(ch) (the character's army object) to 0x1417d88f0, which cannot take null. A general killed while his
+// 4-group army is selected has no army object yet still a leader link -> null+0x80. The tail 0x14300af21..af57 is
+// rewritten to check that object and take the function's own "no value" exit (0x14300aed4) when it is null.
+const RVA_UI_ARMY_TAIL: usize = 0x300af21;
+const UI_ARMY_TAIL_LEN: usize = 0x37;
 
-const SIGS: [(&str, usize, [u8; 24]); 11] = [
+const SIGS: [(&str, usize, [u8; 24]); 15] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -65,7 +78,30 @@ const SIGS: [(&str, usize, [u8; 24]); 11] = [
     ("unit_loop_cap", RVA_U3, hex24("b90e000000ba150000000f45ca3bc10f83a10200008b45ab")),
     ("add_char_core", RVA_ADD_CORE, hex24("48895c240848896c24184889742420574881ec8000000048")),
     ("add_char_existing", RVA_ADD_EXISTING, hex24("48895c240848896c24184889742420574881ec8000000048")),
+    ("cai_site_a", RVA_CAI_SITE_A, hex24("e865586cfe443bf00f833e0100004585e40f843501000041")),
+    ("cai_site_b", RVA_CAI_SITE_B, hex24("e89b486cfe443bf80f83550100004585f60f844c01000041")),
+    ("cai_cap", RVA_CAI_CAP, hex24("4883b9d0010000000f85b2e956fe33c0c3cccccccccccccc")),
+    ("ui_army_tail", RVA_UI_ARMY_TAIL, hex24("488b4708488b4840e8329aa2fe488b88d00b00004885c974")),
 ];
+
+/// The new tail of 0x14300ae00 at `site` (= base + RVA_UI_ARMY_TAIL), 0x37 bytes. On entry rcx = the unit's leader
+/// link (checked non-null, [link] non-null by the code before it).
+pub(crate) fn build_ui_army_tail(site: usize, b: usize) -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    let rel32 = |at: usize, to: usize| ((to as i64 - (at as i64 + 5)) as i32).to_le_bytes();
+    let rel8 = |at: usize, to: usize| { let d = to as i64 - (at as i64 + 2); assert!((-128..=127).contains(&d)); d as i8 as u8 };
+    c.extend_from_slice(&[0x48, 0x8b, 0x09]);                                   // mov rcx,[rcx]   ch
+    let at = site + c.len(); c.push(0xe8); c.extend_from_slice(&rel32(at, b + 0x1a53cd0)); // call army_of(ch)
+    c.extend_from_slice(&[0x48, 0x85, 0xc0]);                                   // test rax,rax
+    let at = site + c.len(); c.push(0x74); c.push(rel8(at, b + 0x300aed4));     // je no-value exit
+    c.extend_from_slice(&[0x48, 0x8b, 0xc8]);                                   // mov rcx,rax
+    let at = site + c.len(); c.push(0xe8); c.extend_from_slice(&rel32(at, b + 0x17d88f0)); // call 0x1417d88f0
+    c.extend_from_slice(&[0x4c, 0x8b, 0xc5]);                                   // mov r8,rbp
+    c.extend_from_slice(&[0x48, 0x8b, 0xd0]);                                   // mov rdx,rax
+    let at = site + c.len(); c.push(0xeb); c.push(rel8(at, b + 0x300aecc));     // jmp 0x14300aecc
+    c.resize(UI_ARMY_TAIL_LEN, 0xcc);
+    c
+}
 
 const fn hex24(s: &str) -> [u8; 24] {
     let b = s.as_bytes();
@@ -252,7 +288,119 @@ unsafe fn character_groups_diag(force: usize) -> (u32, u32, u32) {
 // detours
 // --------------------------------------------------------------------------------------------
 
+
+// ----- caller log (diagnostic, 11 Dec: which engine code asks the raised checks during an AI turn) -----
+extern "system" {
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
+}
+static CALLER_LOG: std::sync::Mutex<Option<std::collections::HashMap<String, (u32, u32)>>> = std::sync::Mutex::new(None);
+static CALLER_ON: AtomicBool = AtomicBool::new(false);
+
+/// Record "site < 3 exe return addresses" with (calls, true results), gated forces with >= 2 groups only.
+fn note_caller(site: &str, force: usize, ok: bool) {
+    if !CALLER_ON.load(Ordering::Relaxed) || force == 0 { return; }
+    unsafe { if !gated(force) || group_count(force) < 2 { return; } }
+    let (base, size) = crate::process::main_module();
+    let mut frames = [core::ptr::null_mut::<c_void>(); 24];
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut()) } as usize;
+    let mut key = format!("{site} g{}", unsafe { group_count(force) });
+    let mut kept = 0;
+    for f in &frames[..n] {
+        let a = *f as usize;
+        if a < base || a >= base + size { continue; }
+        key.push_str(&format!(" < {:x}", a - base + 0x1_4000_0000));
+        kept += 1;
+        if kept == 4 { break; }
+    }
+    if let Ok(mut g) = CALLER_LOG.lock() {
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() < 400 || m.contains_key(&key) {
+            let e = m.entry(key).or_insert((0, 0));
+            e.0 += 1;
+            if ok { e.1 += 1; }
+        }
+    }
+}
+
+/// se_captain_callers(on) -> text "calls/true  site gN < caller < ..." sorted by calls; on = 1 starts (and clears), 0 stops, nil reads
+unsafe extern "C" fn se_captain_callers(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let t = (api.type_)(l, 1);
+    if t > 0 {
+        let on = (api.tointeger)(l, 1) != 0;
+        if on { if let Ok(mut g) = CALLER_LOG.lock() { *g = None; } }
+        CALLER_ON.store(on, Ordering::Relaxed);
+    }
+    let mut rows: Vec<(String, (u32, u32))> = CALLER_LOG.lock().ok().and_then(|g| g.clone()).map(|m| m.into_iter().collect()).unwrap_or_default();
+    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    let mut out = format!("on={}\n", CALLER_ON.load(Ordering::Relaxed) as u8);
+    for (k, (c, ok)) in rows.iter().take(120) { out.push_str(&format!("{c}/{ok}  {k}\n")); }
+    lua::push_str(l, &out);
+    1
+}
+
 type FnU32 = unsafe extern "system" fn(usize) -> u32;
+
+// ----- CAI planner cap (11 Dec) --------------------------------------------------------------------------------------
+static ORIG_CAI_CAP: AtomicUsize = AtomicUsize::new(0);
+static C_CAI_CALLS: AtomicU64 = AtomicU64::new(0);
+static C_CAI_RAISED: AtomicU64 = AtomicU64::new(0);
+/// what the planner objects turned out to be: per site, bit 0 obj is a force, bit 1 [obj+0xc0] is, bit 2 [obj+0x1d0] is
+static CAI_SEEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static CAI_SEEN_N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+unsafe fn is_force(p: usize) -> bool { p > 0x10000 && rq(p) == base() + RVA_FORCE_VT }
+
+/// cap for one planner query: 4 only when the planned force is a gated force, else the engine's 3
+unsafe fn cai_cap_for(site: usize, cand: &[(usize, u32)]) -> u32 {
+    C_CAI_CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut force = 0;
+    for &(p, bit) in cand {
+        if is_force(p) {
+            CAI_SEEN[site].fetch_or(bit, Ordering::Relaxed);
+            if force == 0 { force = p; }
+        }
+    }
+    CAI_SEEN_N[site].fetch_add(1, Ordering::Relaxed);
+    if force != 0 && gated(force) { C_CAI_RAISED.fetch_add(1, Ordering::Relaxed); 4 } else { 3 }
+}
+
+/// sites A / B: `call ret3` replaced by `call stub`; the stub passes the planner object here
+unsafe extern "system" fn cai_site_a(obj: usize) -> u32 {
+    if obj == 0 { return 3; }
+    cai_cap_for(0, &[(obj, 1), (rq(obj + 0xc0), 2)])
+}
+unsafe extern "system" fn cai_site_b(obj: usize) -> u32 {
+    if obj == 0 { return 3; }
+    cai_cap_for(1, &[(obj, 1), (rq(obj + 0xc0), 2)])
+}
+
+/// the planner's per-force capacity getter (vanilla: 3 when [obj+0x1d0] is set, else 0)
+unsafe extern "system" fn cai_cap_detour(obj: usize) -> u32 {
+    let orig: FnU32 = core::mem::transmute(ORIG_CAI_CAP.load(Ordering::Relaxed));
+    let r = orig(obj);
+    if r != 3 { return r; }
+    cai_cap_for(2, &[(obj, 1), (rq(obj + 0x1d0), 4)])
+}
+
+/// Site stub: at the call site rsp is 16-aligned, so after `call stub` it is 8 mod 16. Keeps every register but rax.
+/// rcx = [rbp+off] (the planner object), helper(rcx) -> eax.
+pub(crate) fn build_cai_stub(helper: usize, rbp_off: u32) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(&SAVE); // 7 pushes: rsp back to 16-aligned
+    s.extend_from_slice(&[0x48, 0x8b, 0x8d]); // mov rcx,[rbp+disp32]
+    s.extend_from_slice(&rbp_off.to_le_bytes());
+    s.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]); // sub rsp,0x20 (shadow)
+    s.extend_from_slice(&[0x48, 0xb8]);
+    s.extend_from_slice(&(helper as u64).to_le_bytes()); // mov rax,helper
+    s.extend_from_slice(&[0xff, 0xd0]); // call rax
+    s.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20]); // add rsp,0x20
+    s.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x30]); // mov [rsp+0x30],rax : the saved rax slot
+    s.extend_from_slice(&RESTORE);
+    s.push(0xc3); // ret
+    s
+}
+
 type FnB = unsafe extern "system" fn(usize) -> u8;
 type FnBU = unsafe extern "system" fn(usize, u32) -> u8;
 type FnBP = unsafe extern "system" fn(usize, usize) -> u8;
@@ -278,6 +426,7 @@ unsafe extern "system" fn has_free_slot_detour(holder: usize) -> u8 {
     let n = group_count(force);
     let ok = n < group_cap(force);
     if ok && n >= 3 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    note_caller("A6", force, ok);
     ok as u8
 }
 
@@ -289,9 +438,10 @@ unsafe extern "system" fn can_add_detour(holder: usize, units: u32) -> u8 {
         return orig(holder, units);
     }
     let n = group_count(force);
-    if n >= group_cap(force) { return 0; }
+    if n >= group_cap(force) { note_caller("A5", force, false); return 0; }
     let total = holder_units(holder).saturating_add(units);
     let ok = total <= unit_cap_adding(force, n);
+    note_caller(if ok { "A5" } else { "A5units" }, force, ok);
     if ok && (n >= 3 || total > 21) { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
     ok as u8
 }
@@ -330,6 +480,7 @@ unsafe extern "system" fn has_free_unit_detour(holder: usize) -> u8 {
 /// gated forces may reach 4 groups but never 4 character-led ones.
 unsafe extern "system" fn add_char_detour(force: usize, a: usize, b: usize, ch: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
+    note_caller("A1", force, true);
     let n = group_count(force);
     if n >= 3 {
         if !gated(force) || n >= 4 { return 0; }
@@ -350,6 +501,7 @@ type FnCore = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize
 /// are already character-led. Captain (mercenary) retinues reach can_add by other routes.
 unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
+    note_caller("CORE", force, true);
     if gated(force) && group_count(force) >= 3 && character_groups(force) >= 3 {
         C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
@@ -361,6 +513,7 @@ unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: u
 /// Same rule on the script / model "add existing character" entry (it has its own can_add check).
 unsafe extern "system" fn add_existing_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
+    note_caller("EXIST", force, true);
     if gated(force) && group_count(force) >= 3 && character_groups(force) >= 3 {
         C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
@@ -378,6 +531,7 @@ unsafe extern "system" fn b1_full(force: usize, count: u32) -> u32 {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     let full = count >= group_cap(force);
     if !full && count >= 3 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    note_caller("B1", force, !full);
     full as u32
 }
 
@@ -453,12 +607,14 @@ unsafe fn sig_ok(b: usize) -> Result<(), String> {
         }
     }
     if rq(b + RVA_HOLDER_VT + 0x48) != b + 0x145fa50 { bad.push("holder vtable slot 0x48".into()); }
+    if crate::engineguard::bytes_at::<6>(b + RVA_RET3).as_ref() != Some(&[0xb8, 3, 0, 0, 0, 0xc3]) { bad.push("cai ret3 stub".into()); }
+    if crate::engineguard::bytes_at::<6>(b + RVA_RET3).as_ref() != Some(&[0xb8, 3, 0, 0, 0, 0xc3]) { bad.push("cai ret3 stub".into()); }
     if bad.is_empty() { Ok(()) } else { Err(format!("signature mismatch: {}", bad.join(", "))) }
 }
 
 unsafe fn install_inner(b: usize) -> Result<(), String> {
     sig_ok(b)?;
-    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 8] = [
+    let specs: [(&'static str, usize, usize, &'static AtomicUsize); 9] = [
         ("captain_max_units", RVA_MAX_UNITS, max_units_detour as *const () as usize, &ORIG_MAX_UNITS),
         ("captain_has_free_slot", RVA_HAS_FREE_SLOT, has_free_slot_detour as *const () as usize, &ORIG_HAS_FREE_SLOT),
         ("captain_can_add", RVA_CAN_ADD, can_add_detour as *const () as usize, &ORIG_CAN_ADD),
@@ -467,6 +623,7 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
         ("captain_add_char", RVA_ADD_CHAR, add_char_detour as *const () as usize, &ORIG_ADD_CHAR),
         ("captain_add_core", RVA_ADD_CORE, add_core_detour as *const () as usize, &ORIG_ADD_CORE),
         ("captain_add_existing", RVA_ADD_EXISTING, add_existing_detour as *const () as usize, &ORIG_ADD_EXISTING),
+        ("captain_cai_cap", RVA_CAI_CAP, cai_cap_detour as *const () as usize, &ORIG_CAI_CAP),
     ];
     let mut made = Vec::new();
     for (name, rva, det, orig) in specs {
@@ -483,6 +640,14 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
     core::ptr::copy_nonoverlapping(u3.as_ptr(), u3_stub as *mut u8, u3.len());
     crate::engineguard::make_executable(b1_stub, b1.len());
     crate::engineguard::make_executable(u3_stub, u3.len());
+    let a_stub = crate::engineguard::alloc_near(b + RVA_CAI_SITE_A).ok_or("no stub page near CAI site A")?;
+    let b_stub = crate::engineguard::alloc_near(b + RVA_CAI_SITE_B).ok_or("no stub page near CAI site B")?;
+    let sa = build_cai_stub(cai_site_a as *const () as usize, 0xf0);
+    let sb = build_cai_stub(cai_site_b as *const () as usize, 0xf8);
+    core::ptr::copy_nonoverlapping(sa.as_ptr(), a_stub as *mut u8, sa.len());
+    core::ptr::copy_nonoverlapping(sb.as_ptr(), b_stub as *mut u8, sb.len());
+    crate::engineguard::make_executable(a_stub, sa.len());
+    crate::engineguard::make_executable(b_stub, sb.len());
 
     let detours = DETOURS.get_or_init(|| made);
     let mut enabled: Vec<&RawDetour> = Vec::new();
@@ -507,10 +672,23 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
         v.resize(len, 0x90);
         v
     };
-    let patches: [(&'static str, usize, Vec<u8>); 3] = [
+    let call = |site: usize, stub: usize| -> Vec<u8> {
+        let mut v = vec![0xe8];
+        v.extend_from_slice(&((stub as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+        v
+    };
+    let call = |site: usize, stub: usize| -> Vec<u8> {
+        let mut v = vec![0xe8];
+        v.extend_from_slice(&((stub as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+        v
+    };
+    let patches: [(&'static str, usize, Vec<u8>); 6] = [
         ("captain_add_char_imm", b + RVA_ADD_CHAR_IMM, vec![0x04]),
         ("captain_ui_appoint", b + RVA_B1, jmp(b + RVA_B1, b1_stub, 10)),
         ("captain_unit_loop", b + RVA_U3, jmp(b + RVA_U3, u3_stub, 21)),
+        ("captain_cai_site_a", b + RVA_CAI_SITE_A, call(b + RVA_CAI_SITE_A, a_stub)),
+        ("captain_cai_site_b", b + RVA_CAI_SITE_B, call(b + RVA_CAI_SITE_B, b_stub)),
+        ("captain_ui_army_guard", b + RVA_UI_ARMY_TAIL, build_ui_army_tail(b + RVA_UI_ARMY_TAIL, b)),
     ];
     for (name, at, bytes) in patches.iter() {
         if let Err(e) = crate::engineguard::write_code_for(name, KEY, *at, bytes) {
@@ -533,7 +711,7 @@ pub fn install(t: &Table) {
         Ok(()) => {
             INSTALLED.store(true, Ordering::SeqCst);
             let _ = STATE.set("installed".into());
-            log!("captain retinue installed: 8 detours + 3 code patches (inert until the gate is set)");
+            log!("captain retinue installed: 9 detours + 6 code patches (inert until the gate is set)");
         }
         Err(e) => {
             let _ = STATE.set(format!("not installed: {e}"));
@@ -633,13 +811,63 @@ unsafe extern "C" fn se_captain_chdiff(l: *mut LuaState) -> c_int {
     1
 }
 
+/// [[[ch+0xf0]]+0xbe8] then deref: what 0x141a53cd0 returns (0 if any step is null).
+unsafe fn army_obj(ch: usize) -> usize {
+    let p = rq(ch + 0xf0);
+    let q = if p != 0 { rq(p) } else { 0 };
+    let r = if q != 0 { rq(q + 0xbe8) } else { 0 };
+    if r != 0 { rq(r) } else { 0 }
+}
+
+/// se_captain_links(query_military_force, cqi) -> text, one line per unit entry (force+0x610, count +0x60c):
+/// e=[[arr+i*8]], own=[[e+0x68]] (general's own unit), lead=[[[e+0x260]]+0xbd0] (the character the UI
+/// thinks leads this unit's group; crash 11 Dec read army_obj(lead) = 0), and army_obj of both.
+/// Then one line per retinue group: commander via +0x70 vf38 and its army_obj.
+unsafe extern "C" fn se_captain_links(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let cqi = (api.tointeger)(l, 2) as u32;
+    let f = match force_from_arg(l, 1, cqi) { Ok(f) => f, Err(e) => { lua::push_str(l, &e); return 1; } };
+    let mut out = String::new();
+    let n2 = rd32(f + 0x60c).min(64) as usize;
+    let a2 = rq(f + 0x610);
+    for i in 0..n2 {
+        let e = if a2 != 0 { rq(rq(a2 + i * 8)) } else { 0 };
+        if e == 0 { out.push_str(&format!("u{}: null\n", i)); continue; }
+        let o = rq(e + 0x68);
+        let own = if o != 0 { rq(o) } else { 0 };
+        let x = rq(e + 0x260);
+        let xo = if x != 0 { rq(x) } else { 0 };
+        let lk = if xo != 0 { rq(xo + 0xbd0) } else { 0 };
+        let lead = if lk != 0 { rq(lk) } else { 0 };
+        out.push_str(&format!("u{}: e={:x} own={:x} ownarmy={:x} x={:x} lead={:x} leadarmy={:x}\n", i, e, own,
+            if own != 0 { army_obj(own) } else { 0 }, xo, lead, if lead != 0 { army_obj(lead) } else { 0 }));
+    }
+    let c = rq(f + 0x5e8);
+    let n = rd32(c + 0x24).min(16) as usize;
+    let arr = rq(c + 0x28);
+    for i in 0..n {
+        let ret = rq(rq(arr + i * 8));
+        let link = rq(ret + 0x70);
+        let obj = if link != 0 { rq(link) } else { 0 };
+        let fp = if obj != 0 { rq(rq(obj) + 0x38) } else { 0 };
+        let ch = if fp != 0 { let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(fp); vf(obj) } else { 0 };
+        out.push_str(&format!("g{}: ret={:x} ch={:x} army={:x}\n", i, ret, ch, if ch != 0 { army_obj(ch) } else { 0 }));
+    }
+    lua::push_str(l, &out);
+    1
+}
+
 pub fn info() -> String {
     let n = GATE_N.load(Ordering::Acquire).min(GATE_MAX);
     let ids: Vec<String> = (0..n).map(|i| GATE[i].load(Ordering::Relaxed).to_string()).collect();
     format!(
-        "installed={};gate={};calls={};widened={};char_refused={};state={}",
+        "installed={};gate={};calls={};widened={};char_refused={};cai_calls={};cai_raised={};cai_seen={}/{} {}/{} {}/{};state={}",
         INSTALLED.load(Ordering::Relaxed) as u8, ids.join(","), C_CALLS.load(Ordering::Relaxed),
         C_WIDENED.load(Ordering::Relaxed), C_CHAR_REFUSED.load(Ordering::Relaxed),
+        C_CAI_CALLS.load(Ordering::Relaxed), C_CAI_RAISED.load(Ordering::Relaxed),
+        CAI_SEEN[0].load(Ordering::Relaxed), CAI_SEEN_N[0].load(Ordering::Relaxed),
+        CAI_SEEN[1].load(Ordering::Relaxed), CAI_SEEN_N[1].load(Ordering::Relaxed),
+        CAI_SEEN[2].load(Ordering::Relaxed), CAI_SEEN_N[2].load(Ordering::Relaxed),
         STATE.get().map(String::as_str).unwrap_or("not run")
     )
 }
@@ -654,6 +882,8 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_captain_info", se_captain_info);
     lua::set_global_fn(l, "se_captain_probe", se_captain_probe);
     lua::set_global_fn(l, "se_captain_chdiff", se_captain_chdiff);
+    lua::set_global_fn(l, "se_captain_links", se_captain_links);
+    lua::set_global_fn(l, "se_captain_callers", se_captain_callers);
     if INSTALLED.load(Ordering::Relaxed) {
         lua::set_global_fn(l, "se_captain_gate_set", se_captain_gate_set);
     }
@@ -666,6 +896,27 @@ mod tests {
     fn abs_target(s: &[u8], at: usize) -> u64 {
         assert_eq!(&s[at..at + 6], &[0xff, 0x25, 0, 0, 0, 0]);
         u64::from_le_bytes(s[at + 6..at + 14].try_into().unwrap())
+    }
+
+    #[test]
+    fn ui_army_tail_matches_offline_patch() {
+        // bytes checked against Three_Kingdoms.exe with capstone (11 Dec): no jump into the range, ends in jmp aecc
+        let b = 0x140000000usize;
+        let s = build_ui_army_tail(b + RVA_UI_ARMY_TAIL, b);
+        assert_eq!(s.len(), UI_ARMY_TAIL_LEN);
+        let want = "488b09e8a78da4fe4885c074a6488bc8e8bad97cfe4c8bc5488bd0eb8e";
+        let hex: String = s[..29].iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, want);
+        assert!(s[29..].iter().all(|&x| x == 0xcc));
+    }
+
+    #[test]
+    fn cai_stub_layout() {
+        let s = build_cai_stub(0x1111, 0xf0);
+        assert_eq!(&s[..11], &SAVE);
+        assert_eq!(&s[11..18], &[0x48, 0x8b, 0x8d, 0xf0, 0, 0, 0]);
+        assert_eq!(&s[s.len() - 12..s.len() - 1], &RESTORE);
+        assert_eq!(*s.last().unwrap(), 0xc3);
     }
 
     #[test]
