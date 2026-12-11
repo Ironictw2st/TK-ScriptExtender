@@ -51,7 +51,28 @@ unsafe fn has_marker(l: *mut LuaState) -> bool {
     set
 }
 
+/// attributes (11 Dec 2026), same pattern as reinforce's ensure_battle_safe: battle scripts have
+/// their own globals but share the registry, so the one-key MARKER hides them. Only the read-only
+/// attribute diagnostics (attributes::register_battle) go into every globals table, keyed by the
+/// table's address. No campaign-only native reaches battle scripts.
+unsafe fn ensure_attr_battle(l: *mut LuaState) {
+    let Some(api) = lua::api() else { return };
+    (api.pushvalue)(l, lua::LUA_GLOBALSINDEX);
+    let g = (api.topointer)(l, -1) as usize;
+    (api.settop)(l, -2);
+    let mut key = format!("__se_attr_{g:x}").into_bytes();
+    key.push(0);
+    (api.getfield)(l, lua::LUA_REGISTRYINDEX, key.as_ptr() as *const _);
+    let set = (api.toboolean)(l, -1) != 0;
+    (api.settop)(l, -2);
+    if set { return; }
+    (api.pushboolean)(l, 1);
+    (api.setfield)(l, lua::LUA_REGISTRYINDEX, key.as_ptr() as *const _);
+    crate::attributes::register_battle(l);
+}
+
 unsafe fn ensure_registered(l: *mut LuaState) {
+    ensure_attr_battle(l);
     let lu = l as usize;
     // 0.48.x and older kept a list of state pointers and stopped at 16. Two faults with that
     // (creator spike S1): a state freed on a frontend <-> campaign cycle can come back at the
