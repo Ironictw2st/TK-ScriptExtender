@@ -184,26 +184,42 @@ unsafe fn commander_force(ch: usize) -> usize {
     rq(f)
 }
 
+/// Type-10 characters are skipped by the script's character_list (the binding passes 10):
+/// [[[[ch+0xf0]]+0x68]+0x560]+0x38 (0x141a70740 = [[ch+0xf0]]+0x68).
+unsafe fn char_type_is_10(ch: usize) -> bool {
+    let p = rq(ch + 0xf0);
+    let q = if p != 0 { rq(p) } else { 0 };
+    let r = if q != 0 { rq(q + 0x68) } else { 0 };
+    let t = if r != 0 { rq(r) } else { 0 };
+    let rec = if t != 0 { rq(t + 0x560) } else { 0 };
+    rec != 0 && rd32(rec + 0x38) == 10
+}
+
 /// Living generals in the force, as the script's military_force:character_list() builds them
-/// (0x141433a60 first loop): force+0x740 = array of ptr->character, count at +0x73c; a character
-/// whose [[[[ch+0xf0]]+0x68]+0x560]+0x38 == 10 is skipped (the binding passes 10). A dead general
-/// is not in this list, so his group (now a captain group) is not counted. Live t4: the retinue
-/// commander link still pointed at the dead general and he still had a force pointer.
+/// (0x141433a60): loop 1 = force+0x740 (count +0x73c) ptr->character; loop 2 = the force's unit
+/// entries at force+0x610 (count +0x60c), character = [[entry+0x68]] (a general's own unit). Type 10
+/// skipped. A dead general has no unit, so his group (now a captain group) is not counted.
+/// Live t4/t5: the retinue +0x70 link still returns the dead general; force+0x740 alone was empty.
 unsafe fn character_groups(force: usize) -> u32 {
-    let n = rd32(force + 0x73c).min(64) as usize;
-    let arr = rq(force + 0x740);
-    if arr == 0 { return 0; }
     let mut k = 0;
-    for i in 0..n {
-        let ch = rq(rq(arr + i * 8));
-        if ch == 0 { continue; }
-        let p = rq(ch + 0xf0);
-        let q = if p != 0 { rq(p) } else { 0 };
-        let r = if q != 0 { rq(q + 0x68) } else { 0 };
-        let t = if r != 0 { rq(r) } else { 0 };
-        let rec = if t != 0 { rq(t + 0x560) } else { 0 };
-        if rec != 0 && rd32(rec + 0x38) == 10 { continue; }
-        k += 1;
+    let n1 = rd32(force + 0x73c).min(64) as usize;
+    let a1 = rq(force + 0x740);
+    if a1 != 0 {
+        for i in 0..n1 {
+            let ch = rq(rq(a1 + i * 8));
+            if ch != 0 && !char_type_is_10(ch) { k += 1; }
+        }
+    }
+    let n2 = rd32(force + 0x60c).min(64) as usize;
+    let a2 = rq(force + 0x610);
+    if a2 != 0 {
+        for i in 0..n2 {
+            let e = rq(rq(a2 + i * 8));
+            if e == 0 { continue; }
+            let l = rq(e + 0x68);
+            let ch = if l != 0 { rq(l) } else { 0 };
+            if ch != 0 && !char_type_is_10(ch) { k += 1; }
+        }
     }
     k
 }
