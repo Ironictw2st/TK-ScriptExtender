@@ -111,7 +111,7 @@ fn rel(v: usize) -> String {
 unsafe fn diag_dump(alliance: usize, n: u64) {
     let Some(b) = rq(alliance + 8).and_then(|x| rq(x + 0x400)).and_then(|x| rq(x + 0x150)) else { return };
     let n_all = rd(b + 0x14c).unwrap_or(0);
-    let mut s = format!("victory diag: B={b:#x} state={:?} alliances={n_all}", rd(b + 0x28));
+    let mut s = format!("victory diag: B={b:#x} state={:?} alliances={n_all} clock[+0x38]={:?}", rd(b + 0x28), rd(b + 0x38).map(f32::from_bits));
     if let Some(t) = rq(b + 0x10) {
         s += &format!(" timer[+0xdc]={:?} timeout_winner={:?}",
             rd(t + 0xdc).map(f32::from_bits), rd(t + 0xe0).map(|v| v as i32));
@@ -251,12 +251,16 @@ pub fn info() -> String {
 // H2/H3 live: runs after the engine's per-alliance drain, once per battle tick.
 // --------------------------------------------------------------------------------------------
 
-const TICK_MS_RVA: usize = 0x3c12c98; // u32 ms per battle tick (the drain's period = 1000 / this)
+/// elapsed battle time in ms from the float seconds at B+0x38 (FUN_142181ae0 compares it to the limit [B+0x10]+0xdc)
+unsafe fn clock_ms(b: usize) -> Option<u32> {
+    let s = f32::from_bits(rd(b + 0x38)?);
+    (s.is_finite() && s >= 0.0 && s < 1.0e6).then(|| (s * 1000.0) as u32)
+}
 const HOLD_MS: u32 = 300_000;
 
 struct Live {
     b: usize, active: bool, loc: usize, attacker: i32, defender: i32, orig_tw: i32,
-    start_tickets: u32, last_tick: u32, last_holder: i32, timer: HoldTimer, won: bool,
+    start_tickets: u32, last_ms: u32, last_holder: i32, timer: HoldTimer, won: bool,
 }
 static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
 
@@ -306,18 +310,19 @@ unsafe fn vp_tick(alliance: usize) {
         let active = pending && loc.is_some() && (0..=1).contains(&defender) && start > 0;
         log!("victory: battle {b:#x} active={active} (unwalled setup={pending}, town point={:?}, defender={defender}, tickets={start})", loc.map(|l| l as *const u8));
         *g = Some(Live { b, active, loc: loc.unwrap_or(0), attacker, defender, orig_tw, start_tickets: start,
-            last_tick: rd(ctx + 0xa4).unwrap_or(0), last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });
+            last_ms: clock_ms(b).unwrap_or(0), last_holder: -2, timer: HoldTimer::new(HOLD_MS), won: false });
     }
     let Some(l) = g.as_mut() else { return };
     if !l.active || l.won || rd(b + 0x28) != Some(7) { return; }
-    let Some(tick) = rd(ctx + 0xa4) else { return };
-    if tick == l.last_tick { return; }
-    let tick_ms = rd(BASE.load(Ordering::Relaxed) + TICK_MS_RVA).filter(|&m| (1..=1000).contains(&m)).unwrap_or(100);
-    let dt = tick.wrapping_sub(l.last_tick).saturating_mul(tick_ms).min(1000);
-    l.last_tick = tick;
+    // the engine's own battle clock (B+0x38, seconds; the tick ends the battle when it passes the limit)
+    let Some(now) = clock_ms(b) else { return };
+    if now <= l.last_ms { return; }
+    let dt = (now - l.last_ms).min(1000);
+    l.last_ms = now;
+    let tick = now;
     let Some(h) = rd(l.loc + 0x60).map(|v| v as i32) else { return };
     let holder = if h == l.attacker { Holder::Attacker } else if h == l.defender { Holder::Defender } else { Holder::Nobody };
-    if h != l.last_holder { log!("victory: town point holder {} -> {h} (tick {tick})", l.last_holder); l.last_holder = h; }
+    if h != l.last_holder { log!("victory: town point holder {} -> {h} (battle ms {tick})", l.last_holder); l.last_holder = h; }
     let verdict = l.timer.step(holder, dt);
     let Some(def) = rq(b + 0x150).and_then(|arr| rq(arr + l.defender as usize * 8)) else { return };
     // countdown = defender ticket bar (engine HUD), 0 = the engine's own ticket defeat
