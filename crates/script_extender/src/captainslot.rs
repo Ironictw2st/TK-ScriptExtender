@@ -208,6 +208,30 @@ unsafe fn character_groups(force: usize) -> u32 {
     k
 }
 
+/// Diagnostics for the probe: (raw links, commander has any force, commander force == this force).
+unsafe fn character_groups_diag(force: usize) -> (u32, u32, u32) {
+    let c = rq(force + 0x5e8);
+    let n = rd32(c + 0x24).min(16) as usize;
+    let arr = rq(c + 0x28);
+    let (mut raw, mut any, mut eq) = (0, 0, 0);
+    for i in 0..n {
+        let ret = rq(rq(arr + i * 8));
+        let link = rq(ret + 0x70);
+        if link == 0 { continue; }
+        let obj = rq(link);
+        let f = rq(rq(obj) + 0x38);
+        if f == 0 { continue; }
+        let vf: unsafe extern "system" fn(usize) -> usize = core::mem::transmute(f);
+        let ch = vf(obj);
+        if ch == 0 { continue; }
+        raw += 1;
+        let cf = commander_force(ch);
+        if cf != 0 { any += 1; }
+        if cf == force { eq += 1; }
+    }
+    (raw, any, eq)
+}
+
 // --------------------------------------------------------------------------------------------
 // detours
 // --------------------------------------------------------------------------------------------
@@ -539,9 +563,11 @@ unsafe extern "C" fn se_captain_probe(l: *mut LuaState) -> c_int {
         Ok(f) => {
             let holder = f + 0x780;
             let units = if holder_force(holder) == f { holder_units(holder) } else { u32::MAX };
+            let (raw, any, eq) = character_groups_diag(f);
             let s = format!(
-                "groups={};char_groups={};units={};fid={};flag={};gated={};cap={};ucap={}",
-                group_count(f), character_groups(f), units, faction_id(f), unit_flag(f) as u8, gated(f) as u8, group_cap(f), unit_cap(f)
+                "groups={};char_groups={};units={};fid={};flag={};gated={};cap={};ucap={};led_raw={};led_any={};led_eq={}",
+                group_count(f), character_groups(f), units, faction_id(f), unit_flag(f) as u8, gated(f) as u8, group_cap(f), unit_cap(f),
+                raw, any, eq
             );
             lua::push_str(l, &s);
             1
