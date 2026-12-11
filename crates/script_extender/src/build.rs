@@ -219,6 +219,9 @@ pub fn sync_tag() -> String {
     // victory points on minor settlements (victory.rs): battle setup, read once per session
     feed(crate::victory::KEY);
     feed(if crate::victory::cfg_enabled() { "1" } else { "0" });
+    // the bar flag also marks the town point as a victory point in the battle sim (morale, native drain)
+    feed("victory_points_bar");
+    feed(if crate::victory::cfg_enabled() && crate::victory::bar_enabled() { "1" } else { "0" });
     feed("marriage_blood_generations");
     feed(&crate::marriage::generations().to_string());
     format!("{:04x}", (h ^ (h >> 16)) & 0xffff)
