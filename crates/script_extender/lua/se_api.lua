@@ -578,6 +578,33 @@ function se.modify.recruit(cqi, unit_key, opts)
 	end)
 end
 
+-- se.modify.slot_unit(retinue_cqi, slot_index, unit_key) : put another unit into an occupied slot of a
+-- military force retinue (captains too: they have no recruitment interface). Free, instant, XP kept;
+-- the caller charges any cost. Never slot 0. Model ticks only. (captainslot, 11 Dec 2026)
+function se.modify.slot_unit(retinue_cqi, slot_index, unit_key)
+	local okn, err = need("se_slot_set_unit")
+	if not okn then return false, err end
+	if type(unit_key) ~= "string" or unit_key == "" then return false, "unit_key must be a non-empty string" end
+	if num(slot_index) == nil or num(slot_index) < 1 then return false, "slot_index must be 1 or more (slot 0 is the captain/commander)" end
+	local cm, e0 = cm_()
+	if not cm then return false, e0 end
+	local tag = "slot_unit(" .. str(retinue_cqi) .. ", " .. str(slot_index) .. ", " .. unit_key .. ")"
+	return on_model(tag, function()
+		local r = cm:query_model():military_force_retinue_for_command_queue_index(num(retinue_cqi))
+		if is_null(r) then return false, "no military force retinue " .. str(retinue_cqi) end
+		local pr = r:persistent_retinue()
+		if is_null(pr) then return false, "retinue has no persistent retinue" end
+		local sl = pr:retinue_slots()
+		for i = 0, (num(sl:num_items()) or 0) - 1 do
+			local s = sl:item_at(i)
+			if num(s:slot_index()) == num(slot_index) then
+				return se_slot_set_unit(s, unit_key)
+			end
+		end
+		return false, "slot " .. str(slot_index) .. " not found"
+	end)
+end
+
 -- se.modify.replace(cqi, slot_index, unit_key, opts) : recruit INTO an occupied slot
 function se.modify.replace(cqi, slot_index, unit_key, opts)
 	opts = opts or {}

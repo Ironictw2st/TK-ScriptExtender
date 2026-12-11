@@ -38,6 +38,8 @@ struct Engine {
     string_dtor: unsafe extern "C" fn(*mut c_void),
     iface_vtable: usize,
     item_vtable: usize,
+    slot_vtable: usize,
+    slot_set_record: usize,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -55,6 +57,8 @@ pub fn init(t: &Table) {
             string_dtor: core::mem::transmute(t.get("string_dtor")),
             iface_vtable: t.get("recruit_iface_vtable"),
             item_vtable: t.get("recruit_item_vtable"),
+            slot_vtable: t.get("persistent_slot_vtable"),
+            slot_set_record: t.get("slot_set_record"),
         }
     };
     let _ = ENGINE.set(e);
@@ -63,6 +67,7 @@ pub fn init(t: &Table) {
 pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_slot_items", se_slot_items);
     lua::set_global_fn(l, "se_recruit_unit", se_recruit_unit);
+    lua::set_global_fn(l, "se_slot_set_unit", se_slot_set_unit);
     lua::set_global_fn(l, "se_unit_info", se_unit_info);
     lua::set_global_fn(l, "se_disband_unit", se_disband_unit);
 }
@@ -338,6 +343,46 @@ unsafe extern "C" fn se_slot_items(l: *mut LuaState) -> c_int {
 }
 
 /// se_recruit_unit(q, unit_key, mode) -> ok:boolean, message:string
+/// se_slot_set_unit(q_slot, unit_key) -> ok, message.
+/// `q_slot` is a QUERY_PERSISTENT_RETINUE_SLOT script object. Puts another land_units record into
+/// the slot the way the engine's recruit finisher (FUN_141910ea0) does: slot->vf[0x40](slot, record).
+/// Needs no commanding character, so it works on captain (mercenary) retinues, which have no
+/// recruitment interface. XP/rank (+0x60) is kept. Never slot 0, never an empty slot; model ticks
+/// only (enforced by se_api.lua). Captain upgrades (captainslot, 11 Dec 2026).
+unsafe extern "C" fn se_slot_set_unit(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let mut klen: usize = 0;
+    let kptr = (api.tolstring)(l, 2, &mut klen);
+    let key = if kptr.is_null() { String::new() } else { String::from_utf8_lossy(core::slice::from_raw_parts(kptr as *const u8, klen)).into_owned() };
+    let result: Result<String, String> = (|| {
+        let e = ENGINE.get().ok_or("engine table missing")?;
+        if key.is_empty() { return Err("unit_key must not be empty".into()); }
+        if e.slot_vtable == 0 || e.slot_set_record == 0 { return Err("slot anchors missing (exe build?)".into()); }
+        let slot = object_from_arg(l, 1, e.slot_vtable)?;
+        if !readable(slot, 0x88) { return Err("slot not readable".into()); }
+        if vf(slot, 8) != e.slot_set_record { return Err(format!("slot vf[0x40] is {:#x}, expected {:#x}", vf(slot, 8), e.slot_set_record)); }
+        let old = rq(slot + 0x58);
+        if old == 0 { return Err("slot is empty (only occupied slots are swapped)".into()); }
+        let owner = rq(slot + 0x18);
+        if owner == 0 || !readable(owner + 0x78, 8) { return Err("slot has no model link".into()); }
+        let model = rq(owner + 0x78);
+        let want = unit_record(e, model, &key);
+        if want == 0 { return Err(format!("no land_units record named '{key}'")); }
+        let old_key = record_key(old);
+        if want == old { return Ok(format!("slot already holds {key}")); }
+        let set: unsafe extern "C" fn(*mut c_void, *mut c_void) = core::mem::transmute(e.slot_set_record);
+        set(slot as *mut c_void, want as *mut c_void);
+        let now = rq(slot + 0x58);
+        if now != want { return Err(format!("engine kept {:#x} (wanted {:#x})", now, want)); }
+        Ok(format!("{old_key} -> {key}"))
+    })();
+    match result {
+        Ok(m) => { log!("se_slot_set_unit: {m}"); (api.pushboolean)(l, 1); lua::push_str(l, &m); }
+        Err(er) => { log!("se_slot_set_unit: {er}"); (api.pushboolean)(l, 0); lua::push_str(l, &er); }
+    }
+    2
+}
+
 unsafe extern "C" fn se_recruit_unit(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let mut klen: usize = 0;
