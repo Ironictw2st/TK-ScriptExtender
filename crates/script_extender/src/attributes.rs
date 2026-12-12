@@ -17,7 +17,7 @@
 //!    already redirected, everything here stays inert.
 //! 2. **Steady Ranks** (cfg `attr_steady_ranks`, bit 57): negative morale of kind 42
 //!    (friends routing) is ignored. Rides on battlefix's D5 morale_contribution detour.
-//! 3. **Oathbound** (cfg `attr_oathbound`, bit 58, default OFF until re-tested): the five engine
+//! 3. **Oathbound** (cfg `attr_oathbound`, bit 58, default ON since 11 Dec): the five engine
 //!    "unbreakable" tests in battle unit code (calls to 0xa57340 with bit 40) are redirected to
 //!    oath_test, which answers yes for an Oathbound unit while its own retinue general is present
 //!    and was never lost (retinue table at [unit+0x80]+0x238, see retinue_general_ok). Writes nothing
@@ -85,11 +85,11 @@ const GRANT_CAP: usize = 256;
 const BIT_EXPENDABLE: u32 = 56; // Alex Zhao's Expendable (his remap): no Steady Ranks grant on top
 
 static CFG: OnceLock<[bool; N_FEATURES]> = OnceLock::new();
-/// Default per feature when the cfg has no line for it. Gameplay proof battle, 11 Dec 6:25 PM:
-/// Steady Ranks and Expendable PASS. Oathbound (never clears when its retinue general dies: no
-/// kinds 22-24 reach that retinue) and Mountain Born (the hooked gradient field read 0.0 on every
-/// tick, also up a 0.18 slope: no effect) are OFF until fixed; cfg `=1` still turns them on for tests.
-const DEFAULT_ON: [bool; N_FEATURES] = [true, false, false, true];
+/// Default per feature when the cfg has no line for it. Steady Ranks and Expendable PASS (proof
+/// battle 11 Dec 6:25 PM); Oathbound PASS in its retinue-general form (6:48 PM: on while the unit's
+/// own general lives, off once he is lost), ON by the user's call (8 PM). Mountain Born stays OFF
+/// (no uphill fatigue exists to cancel; retired for Forest Born). cfg `=0` / `=1` still override.
+const DEFAULT_ON: [bool; N_FEATURES] = [true, true, false, true];
 /// The cfg value of every feature, read once (install and the sync tag agree for the session).
 pub fn cfg_enabled() -> [bool; N_FEATURES] {
     *CFG.get_or_init(|| core::array::from_fn(|i| {
@@ -1275,8 +1275,8 @@ mod tests {
         assert!(has(1u64 << 63, MARK_SE_UNBREAKABLE));
         assert!(parse_filter("") == Some(Filter::All) && parse_filter("retinue") == Some(Filter::Retinue));
         assert!(parse_filter("cav_shk") == Some(Filter::Class("cav_shk".into())) && parse_filter("a b").is_none());
-        // 11 Dec proof battle: only Steady Ranks and Expendable ship on by default
-        assert_eq!(DEFAULT_ON, [true, false, false, true]);
+        // steady, oathbound, mountain, expendable: only Mountain Born ships off
+        assert_eq!(DEFAULT_ON, [true, true, false, true]);
         assert_eq!(MARK_BITS, [49, 50, 51]);
     }
     /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
