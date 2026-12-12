@@ -863,6 +863,63 @@ unsafe extern "C" fn se_attr_classfind(l: *mut LuaState) -> c_int {
     1
 }
 
+/// TEST RE: se_attr_classscan(ud_1, class_1, ud_2, class_2, ...) -> locations (up to two pointers
+/// deep: unit -> [+a] -> [+b] -> +o, a/b/o in 0..0x400) whose value (dword "d" or byte "b") is equal
+/// for units of one class and different between classes. Armed probe required. Read-only.
+unsafe extern "C" fn se_attr_classscan(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let n = (api.gettop)(l);
+    let mut us: Vec<(usize, u32)> = Vec::new();
+    let mut i = 1;
+    while i + 1 <= n {
+        let u = if (api.type_)(l, i) == 7 { ud_engine((api.touserdata)(l, i) as usize) } else { 0 };
+        if u != 0 { us.push((u, (api.tointeger)(l, i + 1) as u32)); }
+        i += 2;
+    }
+    const W: usize = 0x400;
+    let ok_ptr = |p: usize| p >= 0x10000 && p & 7 == 0 && p < 0x7fff_ffff_0000 && readable(p, W);
+    // a location's values must split exactly like the classes
+    let fits = |vals: &[u32]| {
+        for x in 0..us.len() { for y in x + 1..us.len() {
+            if (us[x].1 == us[y].1) != (vals[x] == vals[y]) { return false; }
+        } }
+        true
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut check = |bases: &[usize], tag: &str, out: &mut Vec<String>| {
+        for o in (0..W).step_by(4) {
+            let d: Vec<u32> = bases.iter().map(|&b| core::ptr::read_unaligned((b + o) as *const u32)).collect();
+            if fits(&d) { out.push(format!("{tag}+{o:#x}d={}", d.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("/"))); }
+            for k in 0..4 {
+                let bv: Vec<u32> = bases.iter().map(|&b| *((b + o + k) as *const u8) as u32).collect();
+                if fits(&bv) && !fits(&d) { out.push(format!("{tag}+{:#x}b={}", o + k, bv.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("/"))); }
+            }
+        }
+    };
+    if PROBE_ARMED.load(Ordering::Relaxed) && us.len() >= 3 && us.iter().all(|&(u, _)| readable(u, 0x3a68)) {
+        // direct fields over the whole unit
+        for o in (0..0x3a68usize - 4).step_by(4) {
+            let d: Vec<u32> = us.iter().map(|&(u, _)| core::ptr::read_unaligned((u + o) as *const u32)).collect();
+            if fits(&d) { out.push(format!("+{o:#x}d")); }
+        }
+        for a in (0..W).step_by(8) {
+            let p1: Vec<usize> = us.iter().map(|&(u, _)| rq(u + a)).collect();
+            if !p1.iter().all(|&p| ok_ptr(p)) { continue; }
+            check(&p1, &format!("[+{a:#x}]"), &mut out);
+            for b in (0..W).step_by(8) {
+                let p2: Vec<usize> = p1.iter().map(|&p| rq(p + b)).collect();
+                if !p2.iter().all(|&p| ok_ptr(p)) { continue; }
+                check(&p2, &format!("[[+{a:#x}]+{b:#x}]"), &mut out);
+                if out.len() > 120 { break; }
+            }
+            if out.len() > 120 { break; }
+        }
+    }
+    out.truncate(120);
+    lua::push_str(l, &format!("units={};{}", us.len(), out.join(",")));
+    1
+}
+
 /// Battle-side read-only natives (registered into battle globals too, see hook.rs).
 pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_ud", se_attr_ud);
@@ -874,6 +931,7 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_unbind", se_attr_unbind);
     lua::set_global_fn(l, "se_attr_classfind", se_attr_classfind);
     lua::set_global_fn(l, "se_attr_classloc", se_attr_classloc);
+    lua::set_global_fn(l, "se_attr_classscan", se_attr_classscan);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
     lua::set_global_fn(l, "se_attr_units", se_attr_units);
     lua::set_global_fn(l, "se_attr_ledger", se_attr_ledger);
@@ -892,8 +950,8 @@ static BIND_RET_BITS: [AtomicU64; BIND_SLOTS] = [const { AtomicU64::new(0) }; BI
 static BIND_RET_ID: [AtomicI64; BIND_SLOTS] = [const { AtomicI64::new(i64::MIN) }; BIND_SLOTS];
 
 /// Unit class names in the engine's enum order (exe 0x140b502xx parser: inf_mel = 0 ... cav_shk = 5).
-const CLASS_NAMES: [&str; 18] = ["inf_mel", "inf_spr", "inf_pik", "inf_mis", "com", "cav_shk", "cav_mel", "cav_mis",
-    "elph", "spcl", "art_fld", "art_fix", "art_siege", "shp_mel", "shp_mis", "shp_art", "shp_trn", "shp_stk"];
+/// 0..8 read from the parser's returns (11 Dec 8:40 PM): inf_mel is its default 0, chariot 8.
+const CLASS_NAMES: [&str; 9] = ["inf_mel", "inf_spr", "inf_pik", "inf_mis", "com", "cav_shk", "cav_mel", "cav_mis", "chariot"];
 fn class_id(name: &str) -> Option<u32> { CLASS_NAMES.iter().position(|&c| c == name).map(|i| i as u32) }
 /// Where a battle unit keeps its class enum: (pointer offset in the unit or usize::MAX for direct,
 /// dword offset). usize::MAX/MAX = unknown -> class grants reach nobody. Set by se_attr_classloc
