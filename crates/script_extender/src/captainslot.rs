@@ -76,11 +76,14 @@ const UI_ARMY_TAIL_LEN: usize = 0x37;
 // - the Characters tab deploy validity 0x141a77090 asks can_add through the tail-call wrapper 0x14141d7b0 from
 //   0x141a77183 (return 0x141a77188); refusing there greys out CONFIRM before any gold or deployment is charged.
 const RVA_RET_UI_CAPTAIN_ADD: usize = 0x1933c07;
+// swap general (units_panel button_replace -> CharacterReplacementContext): the incoming general is added while
+// the outgoing one still counts, so the captain-only rule must let this caller through (live log 12 Dec).
+const RVA_RET_SWAP_ADD: usize = 0x1a4338a;
 const RVA_RET_UI_DEPLOY_CAN_ADD: usize = 0x1a77188;
 const RVA_ADDSLOT: usize = 0x3149ede;
 const RVA_ADDSLOT_HIDE: usize = 0x3149f15;
 
-const SIGS: [(&str, usize, [u8; 24]); 18] = [
+const SIGS: [(&str, usize, [u8; 24]); 19] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -97,6 +100,7 @@ const SIGS: [(&str, usize, [u8; 24]); 18] = [
     ("cai_cap", RVA_CAI_CAP, hex24("4883b9d0010000000f85b2e956fe33c0c3cccccccccccccc")),
     ("ui_army_tail", RVA_UI_ARMY_TAIL, hex24("488b4708488b4840e8329aa2fe488b88d00b00004885c974")),
     ("ui_add_slot", RVA_ADDSLOT, hex24("83fd03488b6c24387d2d80bf2501000000742484d2742048")),
+    ("swap_add_call", RVA_RET_SWAP_ADD - 5, hex24("e8767f9cff488b74247884c07408498bcfe8554bddff488b")),
     ("ui_captain_add_call", RVA_RET_UI_CAPTAIN_ADD - 5, hex24("e8097aadff84c0750432dbeb64488b85d80000004885c074")),
     ("ui_deploy_can_add_call", RVA_RET_UI_DEPLOY_CAN_ADD - 5, hex24("e828669aff84c075040fbaeb060fb74567488d4dff664109")),
 ];
@@ -462,6 +466,21 @@ fn exe_caller() -> usize {
 }
 const fn exe_va(rva: usize) -> usize { rva + 0x1_4000_0000 }
 
+/// True when `va` is one of the first 4 exe return addresses on the stack (rare gated 3-group path only).
+#[inline(never)]
+fn exe_stack_has(va: usize) -> bool {
+    let (base, size) = crate::process::main_module();
+    let mut frames = [core::ptr::null_mut::<c_void>(); 12];
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut()) } as usize;
+    frames[..n].iter().map(|f| *f as usize).filter(|a| *a >= base && *a < base + size)
+        .take(4).any(|a| a - base + 0x1_4000_0000 == va)
+}
+
+/// CORE/EXIST callers that may add a general to a gated army whose 3 groups are already character-led.
+fn add_route_allowed() -> bool {
+    exe_caller() == exe_va(RVA_RET_UI_CAPTAIN_ADD) || exe_stack_has(exe_va(RVA_RET_SWAP_ADD))
+}
+
 /// Captain-only rule: a gated force at 3+ groups whose groups are all character-led may only take a captain.
 unsafe fn general_slot_closed(force: usize) -> bool {
     gated(force) && group_count(force) >= 3 && character_groups(force) >= 3
@@ -544,7 +563,7 @@ type FnCore = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize
 unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     note_caller("CORE", force, true);
-    if general_slot_closed(force) && exe_caller() != exe_va(RVA_RET_UI_CAPTAIN_ADD) {
+    if general_slot_closed(force) && !add_route_allowed() {
         C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
@@ -556,7 +575,7 @@ unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: u
 unsafe extern "system" fn add_existing_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     note_caller("EXIST", force, true);
-    if general_slot_closed(force) && exe_caller() != exe_va(RVA_RET_UI_CAPTAIN_ADD) {
+    if general_slot_closed(force) && !add_route_allowed() {
         C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
@@ -1034,7 +1053,8 @@ mod tests {
     #[test]
     fn ui_route_sigs_are_calls_to_known_targets() {
         // e8 rel32 at (return - 5): target = return + rel32
-        for (name, ret, want) in [("ui_captain_add_call", RVA_RET_UI_CAPTAIN_ADD, 0x140b610usize),
+        for (name, ret, want) in [("swap_add_call", RVA_RET_SWAP_ADD, 0x140b300usize),
+                                  ("ui_captain_add_call", RVA_RET_UI_CAPTAIN_ADD, 0x140b610usize),
                                   ("ui_deploy_can_add_call", RVA_RET_UI_DEPLOY_CAN_ADD, 0x141d7b0usize)] {
             let sig = SIGS.iter().find(|x| x.0 == name).unwrap();
             assert_eq!(sig.1 + 5, ret);
