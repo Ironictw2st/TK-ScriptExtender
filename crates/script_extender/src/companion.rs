@@ -61,6 +61,7 @@ pub struct LuaFns {
     pub tointeger: unsafe extern "C" fn(*mut LuaState, c_int) -> isize,
     pub tonumber: unsafe extern "C" fn(*mut LuaState, c_int) -> f32,
     pub tolstring: unsafe extern "C" fn(*mut LuaState, c_int, *mut usize) -> *const c_char,
+    pub touserdata: unsafe extern "C" fn(*mut LuaState, c_int) -> *mut c_void,
 }
 
 static LUA_FNS: OnceLock<LuaFns> = OnceLock::new();
@@ -188,7 +189,7 @@ pub fn install(base: usize, size: usize) {
     let fns = LUA_FNS.get_or_init(|| LuaFns {
         gettop: a.gettop, settop: a.settop, type_: a.type_, pushnil: a.pushnil, pushboolean: a.pushboolean,
         pushinteger: a.pushinteger, pushnumber: a.pushnumber, pushlstring: a.pushlstring, toboolean: a.toboolean,
-        tointeger: a.tointeger, tonumber: a.tonumber, tolstring: a.tolstring,
+        tointeger: a.tointeger, tonumber: a.tonumber, tolstring: a.tolstring, touserdata: a.touserdata,
     });
     for (name, want) in list {
         *lock(&CURRENT) = name.clone();
