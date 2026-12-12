@@ -535,9 +535,12 @@ unsafe extern "system" fn add_existing_detour(force: usize, a: usize, b: usize, 
 // --------------------------------------------------------------------------------------------
 
 /// B1: 1 when the UI must refuse (vanilla: container count >= 3), as the `jae` condition.
+/// B1 is the general appoint/drag path (0x143122d50 takes a character), so it applies A1's captain-only rule too: a
+/// gated force at 3+ groups that already has 3 character-led groups is full for generals (12 Dec: the panel offered
+/// a 4th general that A1 then refused silently).
 unsafe extern "system" fn b1_full(force: usize, count: u32) -> u32 {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
-    let full = count >= group_cap(force);
+    let full = count >= group_cap(force) || (count >= 3 && character_groups(force) >= 3);
     if !full && count >= 3 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
     note_caller("B1", force, !full);
     full as u32
