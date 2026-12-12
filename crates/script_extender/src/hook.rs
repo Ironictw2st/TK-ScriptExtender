@@ -24,6 +24,17 @@ thread_local! {
 
 unsafe extern "C" fn detour(l: *mut LuaState) -> c_int {
     let lu = l as usize;
+    if lu != 0 && crate::attributes::take_bind_request() {
+        // attributes: an unbound battle army was seen; bind from this (Lua) thread. The chunk only
+        // acts where CA's `bm` exists, and errors stay inside it.
+        IN_HOOK.with(|flag| {
+            if !flag.get() {
+                flag.set(true);
+                if let Err(e) = lua::run_chunk(l, "se_attr_bind", crate::attributes::BIND_SRC) { log!("attributes: bind chunk: {e}"); }
+                flag.set(false);
+            }
+        });
+    }
     if lu != 0 && LAST_SEEN.load(Ordering::Relaxed) != lu {
         IN_HOOK.with(|flag| {
             if !flag.get() {

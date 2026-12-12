@@ -311,6 +311,7 @@ unsafe fn morale_filter_inner(unit: usize, st: usize, kind: u32, value: i32) -> 
 unsafe fn unit_bits(unit: usize, st: usize) -> u64 {
     let own = attrs(st);
     let army = if readable(unit + 0x80, 8) { rq(unit + 0x80) } else { 0 };
+    if army != 0 && !is_bound(army) && !GRANTS_EMPTY.load(Ordering::Relaxed) { NEED_BIND.store(true, Ordering::Relaxed); }
     let mut g = if army != 0 { army_grant_bits(army) } else { 0 };
     if has(own, BIT_EXPENDABLE) { g &= !(1u64 << ATTR_BITS[F_STEADY]); }
     own | g
@@ -724,6 +725,99 @@ unsafe extern "C" fn se_attr_armies(l: *mut LuaState) -> c_int {
     1
 }
 
+/// Side argument: "attacker" -> 0, "defender" -> 1 (segate's Lua passes strings), or a number
+/// 0/1. Anything else -> -1 (refused).
+unsafe fn side_arg(l: *mut LuaState, idx: c_int) -> i32 {
+    let Some(api) = lua::api() else { return -1 };
+    match (api.type_)(l, idx) {
+        4 => match lua::to_str(l, idx).as_str() { "attacker" => 0, "defender" => 1, _ => -1 },
+        3 => { let v = (api.tointeger)(l, idx) as i32; if v == 0 || v == 1 { v } else { -1 } }
+        _ => -1,
+    }
+}
+
+/// Engine object behind a battle script userdata: [[ud+0]+8] (11 Dec battle probe: alliance,
+/// army and unit userdata all hold it this way). 0 when unreadable.
+unsafe fn ud_engine(ud: usize) -> usize {
+    if ud < 0x10000 || ud & 7 != 0 || !readable(ud, 8) { return 0; }
+    let w = rq(ud);
+    if w < 0x10000 || w & 7 != 0 || !readable(w + 8, 8) { return 0; }
+    let e = rq(w + 8);
+    if e < 0x10000 || e & 7 != 0 || !readable(e, 0x300) { return 0; }
+    e
+}
+
+/// se_attr_bind(army_userdata, "attacker"|"defender", pos) -> granted bits as hex ("" = refused).
+/// Called by the SE's own battle chunk (BIND_SRC) for every army; no 190E Lua.
+unsafe extern "C" fn se_attr_bind(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let army = if (api.type_)(l, 1) == 7 { ud_engine((api.touserdata)(l, 1) as usize) } else { 0 }; // 7 = LUA_TUSERDATA
+    let side = side_arg(l, 2);
+    let pos = (api.tointeger)(l, 3) as i32;
+    let s = if army != 0 && side >= 0 && (0..16).contains(&pos) {
+        BOUND_ARMIES.fetch_add(1, Ordering::Relaxed);
+        format!("{:x}", bind_army(army, side, pos))
+    } else { String::new() };
+    lua::push_str(l, &s);
+    1
+}
+
+/// se_attr_unbind() -> true: forget every battle army (new battle).
+unsafe extern "C" fn se_attr_unbind(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    unbind_all();
+    (api.pushboolean)(l, 1);
+    1
+}
+
+static BOUND_ARMIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Battle bind, run by the SE itself (no 190E Lua, no metatables): when a morale contribution comes
+/// from an army that is not bound, unit_bits raises a request; hook.rs's lua_gettop detour then
+/// runs this chunk on the Lua thread (take_bind_request, capped). It does nothing until CA's lib has
+/// made `bm`. Attacker alliance from the setup context; pos = army order in the alliance (main army
+/// first, as in the pending battle). Re-binds when the phase becomes Deployed. All in pcall.
+pub const BIND_SRC: &str = r#"
+local bm = rawget(_G, "bm")
+if not bm or not se_attr_bind then return end
+local function bind_all()
+	pcall(function()
+		se_attr_unbind()
+		local pa = bm:local_alliance()
+		local patk = effect.get_context_value("CcoBattleRoot", "", "SetupContext.IsPlayerAttacker") and true or false
+		local al = bm:alliances()
+		for i = 1, 2 do
+			local side = ((i == pa) == patk) and "attacker" or "defender"
+			local armies = al:item(i):armies()
+			for j = 1, 16 do
+				local ok, a = pcall(function() return armies:item(j) end)
+				if not ok or not a then break end
+				se_attr_bind(a, side, j - 1)
+			end
+		end
+	end)
+end
+bind_all()
+if not rawget(_G, "__se_attr_bind_set") then
+	rawset(_G, "__se_attr_bind_set", true)
+	pcall(function() bm:register_phase_change_callback("Deployed", bind_all) end)
+end
+"#;
+
+static NEED_BIND: AtomicBool = AtomicBool::new(false);
+/// No grants stored: nothing to bind, so no requests (and no Lua runs) at all.
+static GRANTS_EMPTY: AtomicBool = AtomicBool::new(true);
+static BIND_TRIES: AtomicUsize = AtomicUsize::new(0);
+const BIND_TRY_CAP: usize = 64;
+
+#[inline]
+fn is_bound(army: usize) -> bool { (0..BIND_SLOTS).any(|i| BIND_ARMY[i].load(Ordering::Relaxed) == army) }
+
+/// hook.rs: true once per raised request (capped per battle) -> run BIND_SRC in this state.
+pub fn take_bind_request() -> bool {
+    NEED_BIND.load(Ordering::Relaxed) && NEED_BIND.swap(false, Ordering::AcqRel) && BIND_TRIES.fetch_add(1, Ordering::Relaxed) < BIND_TRY_CAP
+}
+
 /// Battle-side read-only natives (registered into battle globals too, see hook.rs).
 pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_ud", se_attr_ud);
@@ -731,6 +825,8 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_find", se_attr_find);
     lua::set_global_fn(l, "se_attr_armies", se_attr_armies);
     lua::set_global_fn(l, "se_attr_bind_ptr", se_attr_bind_ptr);
+    lua::set_global_fn(l, "se_attr_bind", se_attr_bind);
+    lua::set_global_fn(l, "se_attr_unbind", se_attr_unbind);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
     lua::set_global_fn(l, "se_attr_units", se_attr_units);
     lua::set_global_fn(l, "se_attr_ledger", se_attr_ledger);
@@ -1058,7 +1154,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let cqi = (api.tointeger)(l, 1) as u32;
     let key = lua::to_str(l, 2);
-    let side = (api.tointeger)(l, 3) as i32;
+    let side = side_arg(l, 3);
     let pos = (api.tointeger)(l, 4) as i32;
     let filter = if (api.type_)(l, 5) == 4 { parse_filter(&lua::to_str(l, 5)) } else { Some(Filter::All) }; // 4 = LUA_TSTRING
     let ok = (|| {
@@ -1066,6 +1162,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
         let Some(i) = bit_for_key(key.as_bytes()) else { return false };
         if !GRANTABLE[i] || !ON[i].load(Ordering::Relaxed) { return false; }
         let Some(filter) = filter else { return false };
+        if side < 0 { return false; }
         if campaign_is_mp(l) { return false; }
         let mut g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
         let bit = ATTR_BITS[i];
@@ -1073,6 +1170,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
         if g.iter().any(|e| e.cqi == cqi && e.bit == bit && e.side == side && e.pos == pos && e.filter == filter) { return true; }
         if g.len() >= GRANT_CAP { return false; }
         g.push(Grant { cqi, bit, side, pos, filter });
+        GRANTS_EMPTY.store(false, Ordering::Relaxed);
         true
     })();
     bump(if ok { &GRANTS_STORED } else { &GRANTS_REFUSED });
@@ -1107,6 +1205,9 @@ unsafe extern "C" fn se_attr_ready(l: *mut LuaState) -> c_int {
 unsafe extern "C" fn se_attr_force_clear(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     GRANTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    GRANTS_EMPTY.store(true, Ordering::Relaxed);
+    BIND_TRIES.store(0, Ordering::Relaxed);
+    NEED_BIND.store(false, Ordering::Relaxed);
     PROBE.lock().unwrap_or_else(|p| p.into_inner()).clear();
     PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     for x in SE_ATTR_MB_RING.iter().chain(SE_ATTR_EXP_RING.iter()) { x.store(0, Ordering::Relaxed); }
@@ -1123,9 +1224,9 @@ fn info() -> String {
     let mut s = format!("names={};", NAMES_ON.load(Ordering::Relaxed) as u8);
     for f in 0..N_FEATURES { s.push_str(&format!("{}={};", ATTR_KEYS[f], ON[f].load(Ordering::Relaxed) as u8)); }
     s.push_str(&format!(
-        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={}",
+        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={};bound={}",
         c(&SE_ATTR_MB_SKIPS), c(&SE_ATTR_EXP_SKIPS), c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
-        GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK),
+        GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK), BOUND_ARMIES.load(Ordering::Relaxed),
     ));
     if let Some(st) = STATES.get() {
         for f in 0..N_FEATURES { s.push_str(&format!("|{}_state={}", ATTR_KEYS[f], st[f].replace('|', "/"))); }
