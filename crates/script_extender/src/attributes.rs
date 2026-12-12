@@ -780,7 +780,9 @@ static BOUND_ARMIES: AtomicUsize = AtomicUsize::new(0);
 /// made `bm`. Attacker alliance from the setup context; pos = army order in the alliance (main army
 /// first, as in the pending battle). Re-binds when the phase becomes Deployed. All in pcall.
 pub const BIND_SRC: &str = r#"
-local bm = rawget(_G, "bm")
+-- Plain lookups only: in CA's battle environment the base library and `_G` sit behind the
+-- environment's metatable, so rawget(_G, ...) reads the wrong table (11 Dec 8 PM slot).
+local bm = bm
 if not bm or not se_attr_bind then return end
 local function bind_all()
 	pcall(function()
@@ -801,8 +803,8 @@ local function bind_all()
 	end)
 end
 bind_all()
-if not rawget(_G, "__se_attr_bind_set") then
-	rawset(_G, "__se_attr_bind_set", true)
+if not __se_attr_bind_set then
+	__se_attr_bind_set = true
 	pcall(function() bm:register_phase_change_callback("Deployed", bind_all) end)
 end
 "#;
