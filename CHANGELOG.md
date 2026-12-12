@@ -42,10 +42,15 @@ must use the same version and the same settings: the new switches are part of th
 - Mods can give units new attributes through unit_attributes data:
   - **Steady Ranks** (on): no morale loss from routing allies.
   - **Expendable** (on, ported from Alex Zhao's mod with permission): its rout doesn't shake nearby friends.
-  - **Oathbound** and **Mountain Born**: OFF by default (not working yet); `attr_oathbound=1` / `attr_mountain_born=1`
-    are for testing only.
+  - **Oathbound** (on): granted in battle by a mod (`se_attr_force_grant`), e.g. 190E gives Xu Chu's retinue Oathbound.
+  - **Mountain Born**: OFF by default (`attr_mountain_born=1` is for testing only).
 - Each has its own switch (`attr_*=0` turns it off).
-- `se_attr_ready` stays false in this build: army-wide grants don't apply in battle yet. Mods should keep gating on it.
+- Battle grants: a grant reaches the right army on its own (auto-bind, tested 11 Dec 8:20 PM) and can target the whole
+  army (`all`), only the commander's own retinue (`retinue`, tested 8:24 PM), or a unit class (tested 9:32 PM through
+  its effect; class names: inf_mel, inf_spr, inf_pik, inf_mis, com, cav_shk, cav_mel, cav_mis, chariot).
+- `se_attr_ready(filter [, key])` is now true for `all`, `retinue` and class filters when that attribute is on, so a
+  mod can safely swap an old campaign effect for the battle attribute. Mods should keep gating on it.
+- Test-only read natives `se_attr_classfind` / `se_attr_classscan` stay in (read-only, need the probe switch).
 
 ### For modders: effect gating
 
