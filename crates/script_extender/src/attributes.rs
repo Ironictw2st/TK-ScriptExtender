@@ -311,7 +311,9 @@ unsafe fn morale_filter_inner(unit: usize, st: usize, kind: u32, value: i32) -> 
 unsafe fn unit_bits(unit: usize, st: usize) -> u64 {
     let own = attrs(st);
     let army = if readable(unit + 0x80, 8) { rq(unit + 0x80) } else { 0 };
-    if army != 0 && !is_bound(army) && !GRANTS_EMPTY.load(Ordering::Relaxed) { NEED_BIND.store(true, Ordering::Relaxed); }
+    if army != 0 && !GRANTS_EMPTY.load(Ordering::Relaxed) && BIND_TRIES.load(Ordering::Relaxed) < BIND_TRY_CAP && !is_bound(army) {
+        NEED_BIND.store(true, Ordering::Relaxed);
+    }
     let mut g = if army != 0 { army_grant_bits(army) } else { 0 };
     if has(own, BIT_EXPENDABLE) { g &= !(1u64 << ATTR_BITS[F_STEADY]); }
     own | g
@@ -814,6 +816,8 @@ const BIND_TRY_CAP: usize = 64;
 fn is_bound(army: usize) -> bool { (0..BIND_SLOTS).any(|i| BIND_ARMY[i].load(Ordering::Relaxed) == army) }
 
 /// hook.rs: true once per raised request (capped per battle) -> run BIND_SRC in this state.
+/// Hot path (every lua_gettop): one relaxed load when nothing is pending.
+#[inline(always)]
 pub fn take_bind_request() -> bool {
     NEED_BIND.load(Ordering::Relaxed) && NEED_BIND.swap(false, Ordering::AcqRel) && BIND_TRIES.fetch_add(1, Ordering::Relaxed) < BIND_TRY_CAP
 }
@@ -1224,9 +1228,9 @@ fn info() -> String {
     let mut s = format!("names={};", NAMES_ON.load(Ordering::Relaxed) as u8);
     for f in 0..N_FEATURES { s.push_str(&format!("{}={};", ATTR_KEYS[f], ON[f].load(Ordering::Relaxed) as u8)); }
     s.push_str(&format!(
-        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={};bound={}",
+        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={};bound={};bind_tries={}",
         c(&SE_ATTR_MB_SKIPS), c(&SE_ATTR_EXP_SKIPS), c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
-        GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK), BOUND_ARMIES.load(Ordering::Relaxed),
+        GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK), BOUND_ARMIES.load(Ordering::Relaxed), BIND_TRIES.load(Ordering::Relaxed),
     ));
     if let Some(st) = STATES.get() {
         for f in 0..N_FEATURES { s.push_str(&format!("|{}_state={}", ATTR_KEYS[f], st[f].replace('|', "/"))); }
