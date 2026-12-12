@@ -153,6 +153,7 @@ unsafe fn ensure_registered(l: *mut LuaState) {
     let _g = crate::crash::enter("lua_gettop_register");
     crate::crash::note_lua_thread();
     crate::pool::register(l);
+    crate::companion::register(l);
     LAST_SEEN.store(lu, Ordering::Relaxed);
     log!("registered se_* functions into lua_State {:p}", l);
     // The Lua face of the API (se.query / se.modify) rides along in the DLL so no pack or

@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod addrs;
+mod companion;
 mod audio;
 mod uidev;
 mod cv;
@@ -139,6 +140,9 @@ fn bootstrap() {
     bundles::install_ceofx(&table);
     diplomacy::init(&table);
     dilemma::init(&table);
+    // companions (companion.rs) feed the sync tag, so they load before the version lock is applied
+    crash::boot("companion");
+    companion::install(base, size);
     build::apply_config();
     crash::boot("autoresolve");
     autoresolve::install_hooks(&table);

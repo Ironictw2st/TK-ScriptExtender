@@ -229,6 +229,8 @@ pub fn sync_tag() -> String {
     feed(if crate::victory::cfg_enabled() && crate::victory::bar_enabled() { "1" } else { "0" });
     feed("marriage_blood_generations");
     feed(&crate::marriage::generations().to_string());
+    // companion DLLs (companion.rs): their simulation keys, sorted
+    crate::companion::feed_sync(&mut feed);
     format!("{:04x}", (h ^ (h >> 16)) & 0xffff)
 }
 
@@ -246,7 +248,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "battle_turtle_missile_block", "battle_turtle_flank_immunity", "battle_cantabrian",
     "battle_ranged_melee_targets", "battle_ranged_spread_targets",
     "attr_steady_ranks", "attr_oathbound", "attr_forest_born", "attr_expendable",
-    "captain_retinue",
+    "captain_retinue", "companions",
 ];
 
 /// Campaign-AI nudge switches: install the detours unless the key is "0" (default on; the nudges stay inert at strength 1.0 until the MCT values reach them). In the sync tag.
