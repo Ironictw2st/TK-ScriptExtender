@@ -19,6 +19,8 @@
 //! - A1 add_char_ret    0x140d660  entry detour (count < cap, character-led < 3) + imm 3 -> 4 at 0x140d688
 //! - B1 UI drag/appoint 0x3122e88  mid-function stub (`cmp [rcx+0x24],3 ; jae`)
 //! - U3 unit loop       0x14227e8  mid-function stub (14/21 choice + `cmp eax,ecx ; jae`)
+//! - B2 UI add-slot     0x3149ede  mid-function stub (`cmp ebp,3 ; mov rbp,[rsp+38h] ; jge`): army panel's
+//!   button_add_new_slot visibility (fn 0x143149e50, called from 0x1431226d0 / 0x143141b60 / 0x1431580f0)
 //! create_force's group fill (0x1432f40) is untouched: scripted spawns stay at 3 groups.
 //!
 //! MP: changes the simulation; the key is in build::sync_tag. The gate is refused in MP by se_api.
@@ -65,8 +67,13 @@ const RVA_RET3: usize = 0x3ac8e0;
 // rewritten to check that object and take the function's own "no value" exit (0x14300aed4) when it is null.
 const RVA_UI_ARMY_TAIL: usize = 0x300af21;
 const UI_ARMY_TAIL_LEN: usize = 0x37;
+// Add-slot button (12 Dec, G6 finding): 0x143149e50(panel, rsi) shows button_add_new_slot only while the force's group
+// count ([[[rsi+0x1b0]]+0x5e8]+0x24, in ebp) is below a hard 3, so a gated player at 3 groups could not add the captain.
+// B2 swaps the `cmp ebp,3 ; mov rbp,[rsp+0x38] ; jge 0x143149f15` (10 bytes) for a stub asking group_cap().
+const RVA_ADDSLOT: usize = 0x3149ede;
+const RVA_ADDSLOT_HIDE: usize = 0x3149f15;
 
-const SIGS: [(&str, usize, [u8; 24]); 15] = [
+const SIGS: [(&str, usize, [u8; 24]); 16] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -82,6 +89,7 @@ const SIGS: [(&str, usize, [u8; 24]); 15] = [
     ("cai_site_b", RVA_CAI_SITE_B, hex24("e89b486cfe443bf80f83550100004585f60f844c01000041")),
     ("cai_cap", RVA_CAI_CAP, hex24("4883b9d0010000000f85b2e956fe33c0c3cccccccccccccc")),
     ("ui_army_tail", RVA_UI_ARMY_TAIL, hex24("488b4708488b4840e8329aa2fe488b88d00b00004885c974")),
+    ("ui_add_slot", RVA_ADDSLOT, hex24("83fd03488b6c24387d2d80bf2501000000742484d2742048")),
 ];
 
 /// The new tail of 0x14300ae00 at `site` (= base + RVA_UI_ARMY_TAIL), 0x37 bytes. On entry rcx = the unit's leader
@@ -535,6 +543,15 @@ unsafe extern "system" fn b1_full(force: usize, count: u32) -> u32 {
     full as u32
 }
 
+/// B2: 1 when the army panel must hide button_add_new_slot (vanilla: groups >= 3). `force` is [[rsi+0x1b0]], the
+/// same army object B1 sees; anything else answers exactly like vanilla.
+unsafe extern "system" fn addslot_full(force: usize, count: u32) -> u32 {
+    if !is_force(force) { return (count >= 3) as u32; }
+    let full = count >= group_cap(force);
+    if !full && count >= 3 { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+    full as u32
+}
+
 /// U3: the unit cap the loop compares against (vanilla: flag ? 21 : 14).
 unsafe extern "system" fn u3_cap(force: usize, flag: u32) -> u32 {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -565,6 +582,29 @@ pub(crate) fn build_b1_stub(helper: usize, cont: usize, full: usize) -> Vec<u8> 
     s.extend_from_slice(&[0x75, 14]); // jnz -> full jump (skip the 14-byte cont jump)
     abs_jmp(&mut s, cont);
     abs_jmp(&mut s, full);
+    s
+}
+
+/// B2 stub. At the site rsi = the panel's context (non-null, [[rsi+0x1b0]] already checked non-null by the caller),
+/// ebp = group count, dl = a flag used after the jump, [rsp+0x38] = the caller's saved rbp. Replaces
+/// `cmp ebp,3 ; mov rbp,[rsp+0x38] ; jge hide` (10 bytes); the stub restores rbp itself so both exits match vanilla.
+pub(crate) fn build_addslot_stub(helper: usize, cont: usize, hide: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(&SAVE);
+    s.extend_from_slice(&[0x89, 0xea]); // mov edx,ebp
+    s.extend_from_slice(&[0x48, 0x8b, 0x8e, 0xb0, 0x01, 0x00, 0x00]); // mov rcx,[rsi+0x1b0]
+    s.extend_from_slice(&[0x48, 0x8b, 0x09]); // mov rcx,[rcx]
+    s.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // sub rsp,0x28 (site 16-aligned; 7 pushes + 0x28 keeps it)
+    s.extend_from_slice(&[0x48, 0xb8]);
+    s.extend_from_slice(&(helper as u64).to_le_bytes()); // mov rax,helper
+    s.extend_from_slice(&[0xff, 0xd0]); // call rax
+    s.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28]); // add rsp,0x28
+    s.extend_from_slice(&[0x85, 0xc0]); // test eax,eax
+    s.extend_from_slice(&RESTORE); // pops keep the flags
+    s.extend_from_slice(&[0x48, 0x8b, 0x6c, 0x24, 0x38]); // mov rbp,[rsp+0x38] (the replaced instruction; no flags)
+    s.extend_from_slice(&[0x75, 14]); // jnz -> hide jump
+    abs_jmp(&mut s, cont);
+    abs_jmp(&mut s, hide);
     s
 }
 
@@ -634,6 +674,10 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
     // stubs first (pages near their sites), so a failure here writes nothing
     let b1_stub = crate::engineguard::alloc_near(b + RVA_B1).ok_or("no stub page near B1")?;
     let u3_stub = crate::engineguard::alloc_near(b + RVA_U3).ok_or("no stub page near U3")?;
+    let b2_stub = crate::engineguard::alloc_near(b + RVA_ADDSLOT).ok_or("no stub page near B2")?;
+    let b2 = build_addslot_stub(addslot_full as *const () as usize, b + RVA_ADDSLOT + 10, b + RVA_ADDSLOT_HIDE);
+    core::ptr::copy_nonoverlapping(b2.as_ptr(), b2_stub as *mut u8, b2.len());
+    crate::engineguard::make_executable(b2_stub, b2.len());
     let b1 = build_b1_stub(b1_full as *const () as usize, b + RVA_B1 + 10, b + 0x3122fe5);
     let u3 = build_u3_stub(u3_cap as *const () as usize, b + RVA_U3 + 21, b + 0x1422a9e);
     core::ptr::copy_nonoverlapping(b1.as_ptr(), b1_stub as *mut u8, b1.len());
@@ -682,9 +726,10 @@ unsafe fn install_inner(b: usize) -> Result<(), String> {
         v.extend_from_slice(&((stub as i64 - (site as i64 + 5)) as i32).to_le_bytes());
         v
     };
-    let patches: [(&'static str, usize, Vec<u8>); 6] = [
+    let patches: [(&'static str, usize, Vec<u8>); 7] = [
         ("captain_add_char_imm", b + RVA_ADD_CHAR_IMM, vec![0x04]),
         ("captain_ui_appoint", b + RVA_B1, jmp(b + RVA_B1, b1_stub, 10)),
+        ("captain_ui_add_slot", b + RVA_ADDSLOT, jmp(b + RVA_ADDSLOT, b2_stub, 10)),
         ("captain_unit_loop", b + RVA_U3, jmp(b + RVA_U3, u3_stub, 21)),
         ("captain_cai_site_a", b + RVA_CAI_SITE_A, call(b + RVA_CAI_SITE_A, a_stub)),
         ("captain_cai_site_b", b + RVA_CAI_SITE_B, call(b + RVA_CAI_SITE_B, b_stub)),
@@ -932,6 +977,30 @@ mod tests {
         let r = n - 30 - RESTORE.len();
         assert_eq!(&s[r..r + RESTORE.len()], &RESTORE);
         assert_eq!(&s[r - 2..r], &[0x85, 0xc0]); // test eax,eax before the pops
+    }
+
+    #[test]
+    fn addslot_stub_layout() {
+        let s = build_addslot_stub(0x1111, 0x2222, 0x3333);
+        let n = s.len();
+        assert_eq!(abs_target(&s, n - 28), 0x2222); // fall through = vanilla "below cap" path (site + 10)
+        assert_eq!(abs_target(&s, n - 14), 0x3333); // hide
+        assert_eq!(&s[n - 30..n - 28], &[0x75, 14]);
+        assert_eq!(&s[n - 35..n - 30], &[0x48, 0x8b, 0x6c, 0x24, 0x38]); // rbp restored on both exits
+        let r = n - 35 - RESTORE.len();
+        assert_eq!(&s[r..r + RESTORE.len()], &RESTORE);
+        assert_eq!(&s[r - 2..r], &[0x85, 0xc0]);
+        assert_eq!(&s[..SAVE.len()], &SAVE);
+        assert_eq!(&s[SAVE.len()..SAVE.len() + 12], &[0x89, 0xea, 0x48, 0x8b, 0x8e, 0xb0, 0x01, 0, 0, 0x48, 0x8b, 0x09]);
+    }
+
+    #[test]
+    fn addslot_sig_matches_site() {
+        let sig = SIGS.iter().find(|x| x.0 == "ui_add_slot").unwrap();
+        assert_eq!(sig.1, RVA_ADDSLOT);
+        assert_eq!(&sig.2[0..10], &[0x83, 0xfd, 0x03, 0x48, 0x8b, 0x6c, 0x24, 0x38, 0x7d, 0x2d]);
+        // jge rel8 0x2d from site + 10 lands on the hide exit
+        assert_eq!(RVA_ADDSLOT + 10 + 0x2d, RVA_ADDSLOT_HIDE);
     }
 
     #[test]
