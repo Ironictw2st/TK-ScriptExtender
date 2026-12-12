@@ -10,7 +10,7 @@
 //! nothing is loaded and the script extender behaves exactly as before.
 //!
 //! The companion gets a C table of services (`SeApi`) and returns 0 on success. It may only
-//! call `sync_feed` / `register_lua` during `se_companion_init`; later calls are ignored.
+//! call `sync_feed` / `register_lua` / `register_lua_battle` during `se_companion_init`; later calls are ignored.
 //! Every key fed through `sync_feed` goes into `build::sync_tag`, so a player with a
 //! companion (or with different companion settings) never shares a lobby with one without.
 use crate::lua::{self, CFunction, LuaState};
@@ -42,6 +42,10 @@ pub struct SeApi {
     pub register_lua: unsafe extern "C" fn(*const u8, usize, CFunction),
     /// The game's Lua C functions, for the companion's own natives.
     pub lua: *const LuaFns,
+    /// Expose a native as a Lua global in every globals table, battle scripts included (init
+    /// only). Use only for natives that are safe outside the campaign model. Appended after
+    /// `lua`: a companion checks `size` before using it.
+    pub register_lua_battle: unsafe extern "C" fn(*const u8, usize, CFunction),
 }
 
 /// Stable (repr(C)) copy of the Lua functions a companion native needs. Field order is ABI:
@@ -71,6 +75,7 @@ type InitFn = unsafe extern "C" fn(*const SeApi) -> i32;
 static INIT_OPEN: AtomicBool = AtomicBool::new(false);
 static SYNC: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static NATIVES: Mutex<Vec<(&'static str, CFunction)>> = Mutex::new(Vec::new());
+static BATTLE_NATIVES: Mutex<Vec<(&'static str, CFunction)>> = Mutex::new(Vec::new());
 static CURRENT: Mutex<String> = Mutex::new(String::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -118,14 +123,21 @@ unsafe extern "C" fn api_sync_feed(k: *const u8, kn: usize, v: *const u8, vn: us
     lock(&SYNC).push((key.to_string(), val.to_string()));
 }
 
-unsafe extern "C" fn api_register_lua(n: *const u8, nn: usize, f: CFunction) {
-    if !INIT_OPEN.load(Ordering::Acquire) { return; }
-    let Some(name) = text(n, nn) else { return };
+unsafe fn native_name(n: *const u8, nn: usize) -> Option<&'static str> {
+    if !INIT_OPEN.load(Ordering::Acquire) { return None; }
+    let name = text(n, nn)?;
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return;
+        return None;
     }
-    let name: &'static str = Box::leak(name.to_string().into_boxed_str());
-    lock(&NATIVES).push((name, f));
+    Some(Box::leak(name.to_string().into_boxed_str()))
+}
+
+unsafe extern "C" fn api_register_lua(n: *const u8, nn: usize, f: CFunction) {
+    if let Some(name) = native_name(n, nn) { lock(&NATIVES).push((name, f)); }
+}
+
+unsafe extern "C" fn api_register_lua_battle(n: *const u8, nn: usize, f: CFunction) {
+    if let Some(name) = native_name(n, nn) { lock(&BATTLE_NATIVES).push((name, f)); }
 }
 
 #[link(name = "bcrypt")]
@@ -226,6 +238,7 @@ pub fn install(base: usize, size: usize) {
             sync_feed: api_sync_feed,
             register_lua: api_register_lua,
             lua: fns as *const LuaFns,
+            register_lua_battle: api_register_lua_battle,
         };
         let (sync_before, natives_before) = (lock(&SYNC).len(), lock(&NATIVES).len());
         INIT_OPEN.store(true, Ordering::Release);
@@ -265,6 +278,19 @@ pub unsafe fn register(l: *mut LuaState) {
         lua::set_global_fn(l, name, f);
     }
 }
+
+/// Register the companions' battle-safe natives into one globals table (hook.rs calls this once
+/// per globals table, battle scripts included).
+pub unsafe fn register_battle(l: *mut LuaState) -> usize {
+    let natives = lock(&BATTLE_NATIVES).clone();
+    for (name, f) in &natives {
+        lua::set_global_fn(l, name, *f);
+    }
+    natives.len()
+}
+
+/// Any battle-safe companion natives at all (hook.rs skips the per-table work when none).
+pub fn has_battle_natives() -> bool { !lock(&BATTLE_NATIVES).is_empty() }
 
 #[cfg(test)]
 mod tests {

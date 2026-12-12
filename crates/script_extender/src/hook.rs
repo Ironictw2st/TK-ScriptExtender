@@ -116,9 +116,30 @@ unsafe fn ensure_attr_battle(l: *mut LuaState) {
     crate::attributes::register_battle(l);
 }
 
+/// companions (12 Dec 2026), same pattern again: natives a companion registered with
+/// `register_lua_battle` go into every globals table, keyed by the table's address.
+unsafe fn ensure_companion_battle(l: *mut LuaState) {
+    if !crate::companion::has_battle_natives() { return; }
+    let Some(api) = lua::api() else { return };
+    (api.pushvalue)(l, lua::LUA_GLOBALSINDEX);
+    let g = (api.topointer)(l, -1) as usize;
+    (api.settop)(l, -2);
+    let mut key = format!("__se_comp_{g:x}").into_bytes();
+    key.push(0);
+    (api.getfield)(l, lua::LUA_REGISTRYINDEX, key.as_ptr() as *const _);
+    let set = (api.toboolean)(l, -1) != 0;
+    (api.settop)(l, -2);
+    if set { return; }
+    (api.pushboolean)(l, 1);
+    (api.setfield)(l, lua::LUA_REGISTRYINDEX, key.as_ptr() as *const _);
+    let n = crate::companion::register_battle(l);
+    log!("{n} companion battle natives registered into globals 0x{g:x} (lua_State {:p})", l);
+}
+
 unsafe fn ensure_registered(l: *mut LuaState) {
     ensure_battle_safe(l);
     ensure_attr_battle(l);
+    ensure_companion_battle(l);
     let lu = l as usize;
     // 0.48.x and older kept a list of state pointers and stopped at 16. Two faults with that
     // (creator spike S1): a state freed on a frontend <-> campaign cycle can come back at the
