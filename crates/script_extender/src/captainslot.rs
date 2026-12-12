@@ -70,10 +70,17 @@ const UI_ARMY_TAIL_LEN: usize = 0x37;
 // Add-slot button (12 Dec, G6 finding): 0x143149e50(panel, rsi) shows button_add_new_slot only while the force's group
 // count ([[[rsi+0x1b0]]+0x5e8]+0x24, in ebp) is below a hard 3, so a gated player at 3 groups could not add the captain.
 // B2 swaps the `cmp ebp,3 ; mov rbp,[rsp+0x38] ; jge 0x143149f15` (10 bytes) for a stub asking group_cap().
+// UI route split (12 Dec, G7/G8 live caller logs). The captain-only rule must know which UI asked:
+// - the Retinue Deployment captain recruit enters the core add 0x14140b610 from 0x141933c02 (return 0x141933c07);
+//   it is a captain, so CORE/EXIST must not count it as a 4th general;
+// - the Characters tab deploy validity 0x141a77090 asks can_add through the tail-call wrapper 0x14141d7b0 from
+//   0x141a77183 (return 0x141a77188); refusing there greys out CONFIRM before any gold or deployment is charged.
+const RVA_RET_UI_CAPTAIN_ADD: usize = 0x1933c07;
+const RVA_RET_UI_DEPLOY_CAN_ADD: usize = 0x1a77188;
 const RVA_ADDSLOT: usize = 0x3149ede;
 const RVA_ADDSLOT_HIDE: usize = 0x3149f15;
 
-const SIGS: [(&str, usize, [u8; 24]); 16] = [
+const SIGS: [(&str, usize, [u8; 24]); 18] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -90,6 +97,8 @@ const SIGS: [(&str, usize, [u8; 24]); 16] = [
     ("cai_cap", RVA_CAI_CAP, hex24("4883b9d0010000000f85b2e956fe33c0c3cccccccccccccc")),
     ("ui_army_tail", RVA_UI_ARMY_TAIL, hex24("488b4708488b4840e8329aa2fe488b88d00b00004885c974")),
     ("ui_add_slot", RVA_ADDSLOT, hex24("83fd03488b6c24387d2d80bf2501000000742484d2742048")),
+    ("ui_captain_add_call", RVA_RET_UI_CAPTAIN_ADD - 5, hex24("e8097aadff84c0750432dbeb64488b85d80000004885c074")),
+    ("ui_deploy_can_add_call", RVA_RET_UI_DEPLOY_CAN_ADD - 5, hex24("e828669aff84c075040fbaeb060fb74567488d4dff664109")),
 ];
 
 /// The new tail of 0x14300ae00 at `site` (= base + RVA_UI_ARMY_TAIL), 0x37 bytes. On entry rcx = the unit's leader
@@ -438,6 +447,26 @@ unsafe extern "system" fn has_free_slot_detour(holder: usize) -> u8 {
     ok as u8
 }
 
+/// First return address inside the game exe on the current stack, as a 0x14... VA (0 if none). Only called on the
+/// rare gated 3-group path, never on the hot path.
+#[inline(never)]
+fn exe_caller() -> usize {
+    let (base, size) = crate::process::main_module();
+    let mut frames = [core::ptr::null_mut::<c_void>(); 8];
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut()) } as usize;
+    for f in &frames[..n] {
+        let a = *f as usize;
+        if a >= base && a < base + size { return a - base + 0x1_4000_0000; }
+    }
+    0
+}
+const fn exe_va(rva: usize) -> usize { rva + 0x1_4000_0000 }
+
+/// Captain-only rule: a gated force at 3+ groups whose groups are all character-led may only take a captain.
+unsafe fn general_slot_closed(force: usize) -> bool {
+    gated(force) && group_count(force) >= 3 && character_groups(force) >= 3
+}
+
 unsafe extern "system" fn can_add_detour(holder: usize, units: u32) -> u8 {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     let force = holder_force(holder);
@@ -447,6 +476,11 @@ unsafe extern "system" fn can_add_detour(holder: usize, units: u32) -> u8 {
     }
     let n = group_count(force);
     if n >= group_cap(force) { note_caller("A5", force, false); return 0; }
+    if n >= 3 && general_slot_closed(force) && exe_caller() == exe_va(RVA_RET_UI_DEPLOY_CAN_ADD) {
+        C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
+        note_caller("A5deploy", force, false);
+        return 0;
+    }
     let total = holder_units(holder).saturating_add(units);
     let ok = total <= unit_cap_adding(force, n);
     note_caller(if ok { "A5" } else { "A5units" }, force, ok);
@@ -510,7 +544,7 @@ type FnCore = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize
 unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     note_caller("CORE", force, true);
-    if gated(force) && group_count(force) >= 3 && character_groups(force) >= 3 {
+    if general_slot_closed(force) && exe_caller() != exe_va(RVA_RET_UI_CAPTAIN_ADD) {
         C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
@@ -522,7 +556,7 @@ unsafe extern "system" fn add_core_detour(force: usize, a: usize, b: usize, c: u
 unsafe extern "system" fn add_existing_detour(force: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     note_caller("EXIST", force, true);
-    if gated(force) && group_count(force) >= 3 && character_groups(force) >= 3 {
+    if general_slot_closed(force) && exe_caller() != exe_va(RVA_RET_UI_CAPTAIN_ADD) {
         C_CHAR_REFUSED.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
@@ -759,7 +793,7 @@ pub fn install(t: &Table) {
         Ok(()) => {
             INSTALLED.store(true, Ordering::SeqCst);
             let _ = STATE.set("installed".into());
-            log!("captain retinue installed: 9 detours + 6 code patches (inert until the gate is set)");
+            log!("captain retinue installed: 9 detours + 7 code patches (inert until the gate is set)");
         }
         Err(e) => {
             let _ = STATE.set(format!("not installed: {e}"));
@@ -995,6 +1029,20 @@ mod tests {
         assert_eq!(&s[r - 2..r], &[0x85, 0xc0]);
         assert_eq!(&s[..SAVE.len()], &SAVE);
         assert_eq!(&s[SAVE.len()..SAVE.len() + 12], &[0x89, 0xea, 0x48, 0x8b, 0x8e, 0xb0, 0x01, 0, 0, 0x48, 0x8b, 0x09]);
+    }
+
+    #[test]
+    fn ui_route_sigs_are_calls_to_known_targets() {
+        // e8 rel32 at (return - 5): target = return + rel32
+        for (name, ret, want) in [("ui_captain_add_call", RVA_RET_UI_CAPTAIN_ADD, 0x140b610usize),
+                                  ("ui_deploy_can_add_call", RVA_RET_UI_DEPLOY_CAN_ADD, 0x141d7b0usize)] {
+            let sig = SIGS.iter().find(|x| x.0 == name).unwrap();
+            assert_eq!(sig.1 + 5, ret);
+            assert_eq!(sig.2[0], 0xe8);
+            let rel = i32::from_le_bytes([sig.2[1], sig.2[2], sig.2[3], sig.2[4]]) as isize;
+            assert_eq!((ret as isize + rel) as usize, want, "{name}");
+        }
+        assert_eq!(exe_va(RVA_RET_UI_CAPTAIN_ADD), 0x141933c07);
     }
 
     #[test]
