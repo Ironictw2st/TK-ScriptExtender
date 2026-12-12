@@ -17,7 +17,7 @@
 //!    already redirected, everything here stays inert.
 //! 2. **Steady Ranks** (cfg `attr_steady_ranks`, bit 57): negative morale of kind 42
 //!    (friends routing) is ignored. Rides on battlefix's D5 morale_contribution detour.
-//! 3. **Oathbound** (cfg `attr_oathbound`, bit 58, default OFF until re-tested): the five engine
+//! 3. **Oathbound** (cfg `attr_oathbound`, bit 58, default ON since 11 Dec): the five engine
 //!    "unbreakable" tests in battle unit code (calls to 0xa57340 with bit 40) are redirected to
 //!    oath_test, which answers yes for an Oathbound unit while its own retinue general is present
 //!    and was never lost (retinue table at [unit+0x80]+0x238, see retinue_general_ok). Writes nothing
@@ -39,7 +39,7 @@ use crate::addrs::Table;
 use crate::log;
 use crate::lua::{self, LuaState};
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 type P = *mut c_void;
@@ -85,11 +85,11 @@ const GRANT_CAP: usize = 256;
 const BIT_EXPENDABLE: u32 = 56; // Alex Zhao's Expendable (his remap): no Steady Ranks grant on top
 
 static CFG: OnceLock<[bool; N_FEATURES]> = OnceLock::new();
-/// Default per feature when the cfg has no line for it. Gameplay proof battle, 11 Dec 6:25 PM:
-/// Steady Ranks and Expendable PASS. Oathbound (never clears when its retinue general dies: no
-/// kinds 22-24 reach that retinue) and Mountain Born (the hooked gradient field read 0.0 on every
-/// tick, also up a 0.18 slope: no effect) are OFF until fixed; cfg `=1` still turns them on for tests.
-const DEFAULT_ON: [bool; N_FEATURES] = [true, false, false, true];
+/// Default per feature when the cfg has no line for it. Steady Ranks and Expendable PASS (proof
+/// battle 11 Dec 6:25 PM); Oathbound PASS in its retinue-general form (6:48 PM: on while the unit's
+/// own general lives, off once he is lost), ON by the user's call (8 PM). Mountain Born stays OFF
+/// (no uphill fatigue exists to cancel; retired for Forest Born). cfg `=0` / `=1` still override.
+const DEFAULT_ON: [bool; N_FEATURES] = [true, true, false, true];
 /// The cfg value of every feature, read once (install and the sync tag agree for the session).
 pub fn cfg_enabled() -> [bool; N_FEATURES] {
     *CFG.get_or_init(|| core::array::from_fn(|i| {
@@ -275,7 +275,7 @@ struct Led {
 static LEDGER: Mutex<Vec<Led>> = Mutex::new(Vec::new());
 
 unsafe fn ledger_note(unit: usize, st: usize, kind: u32, value: i32, dropped: bool) {
-    let mask = attrs(st) | (core::ptr::read_unaligned(cell_b(st)) & (MARKERS | (1u64 << BIT_UNBREAKABLE)));
+    let mask = unit_bits(unit, st) | (core::ptr::read_unaligned(cell_b(st)) & (MARKERS | (1u64 << BIT_UNBREAKABLE)));
     let mut g = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
     let i = match g.iter().position(|e| e.unit == unit) {
         Some(i) => i,
@@ -311,7 +311,10 @@ unsafe fn morale_filter_inner(unit: usize, st: usize, kind: u32, value: i32) -> 
 unsafe fn unit_bits(unit: usize, st: usize) -> u64 {
     let own = attrs(st);
     let army = if readable(unit + 0x80, 8) { rq(unit + 0x80) } else { 0 };
-    let mut g = if army != 0 { army_grant_bits(army) } else { 0 };
+    if army != 0 && !GRANTS_EMPTY.load(Ordering::Relaxed) && BIND_TRIES.load(Ordering::Relaxed) < BIND_TRY_CAP && !is_bound(army) {
+        NEED_BIND.store(true, Ordering::Relaxed);
+    }
+    let mut g = if army != 0 { army_grant_bits(army, unit) } else { 0 };
     if has(own, BIT_EXPENDABLE) { g &= !(1u64 << ATTR_BITS[F_STEADY]); }
     own | g
 }
@@ -724,6 +727,199 @@ unsafe extern "C" fn se_attr_armies(l: *mut LuaState) -> c_int {
     1
 }
 
+/// Side argument: "attacker" -> 0, "defender" -> 1 (segate's Lua passes strings), or a number
+/// 0/1. Anything else -> -1 (refused).
+unsafe fn side_arg(l: *mut LuaState, idx: c_int) -> i32 {
+    let Some(api) = lua::api() else { return -1 };
+    match (api.type_)(l, idx) {
+        4 => match lua::to_str(l, idx).as_str() { "attacker" => 0, "defender" => 1, _ => -1 },
+        3 => { let v = (api.tointeger)(l, idx) as i32; if v == 0 || v == 1 { v } else { -1 } }
+        _ => -1,
+    }
+}
+
+/// Engine object behind a battle script userdata: [[ud+0]+8] (11 Dec battle probe: alliance,
+/// army and unit userdata all hold it this way). 0 when unreadable.
+unsafe fn ud_engine(ud: usize) -> usize {
+    if ud < 0x10000 || ud & 7 != 0 || !readable(ud, 8) { return 0; }
+    let w = rq(ud);
+    if w < 0x10000 || w & 7 != 0 || !readable(w + 8, 8) { return 0; }
+    let e = rq(w + 8);
+    if e < 0x10000 || e & 7 != 0 || !readable(e, 0x300) { return 0; }
+    e
+}
+
+/// se_attr_bind(army_userdata, "attacker"|"defender", pos) -> granted bits as hex ("" = refused).
+/// Called by the SE's own battle chunk (BIND_SRC) for every army; no 190E Lua.
+unsafe extern "C" fn se_attr_bind(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let army = if (api.type_)(l, 1) == 7 { ud_engine((api.touserdata)(l, 1) as usize) } else { 0 }; // 7 = LUA_TUSERDATA
+    let side = side_arg(l, 2);
+    let pos = (api.tointeger)(l, 3) as i32;
+    let s = if army != 0 && side >= 0 && (0..16).contains(&pos) {
+        BOUND_ARMIES.fetch_add(1, Ordering::Relaxed);
+        format!("{:x}", bind_army(army, side, pos))
+    } else { String::new() };
+    lua::push_str(l, &s);
+    1
+}
+
+/// se_attr_unbind() -> true: forget every battle army (new battle).
+unsafe extern "C" fn se_attr_unbind(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    unbind_all();
+    (api.pushboolean)(l, 1);
+    1
+}
+
+static BOUND_ARMIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Battle bind, run by the SE itself (no 190E Lua, no metatables): when a morale contribution comes
+/// from an army that is not bound, unit_bits raises a request; hook.rs's lua_gettop detour then
+/// runs this chunk on the Lua thread (take_bind_request, capped). It does nothing until CA's lib has
+/// made `bm`. Attacker alliance from the setup context; pos = army order in the alliance (main army
+/// first, as in the pending battle). Re-binds when the phase becomes Deployed. All in pcall.
+pub const BIND_SRC: &str = r#"
+-- Plain lookups only: in CA's battle environment the base library and `_G` sit behind the
+-- environment's metatable, so rawget(_G, ...) reads the wrong table (11 Dec 8 PM slot).
+local bm = bm
+if not bm or not se_attr_bind then return end
+local function bind_all()
+	pcall(function()
+		se_attr_unbind()
+		local pa = bm:local_alliance()
+		if type(pa) ~= "number" then return end -- never guess a side
+		local patk = effect.get_context_value("CcoBattleRoot", "", "SetupContext.IsPlayerAttacker") and true or false
+		local al = bm:alliances()
+		for i = 1, 2 do
+			local side = ((i == pa) == patk) and "attacker" or "defender"
+			local armies = al:item(i):armies()
+			for j = 1, 16 do
+				local ok, a = pcall(function() return armies:item(j) end)
+				if not ok or not a then break end
+				se_attr_bind(a, side, j - 1)
+			end
+		end
+	end)
+end
+bind_all()
+if not __se_attr_bind_set then
+	__se_attr_bind_set = true
+	pcall(function() bm:register_phase_change_callback("Deployed", bind_all) end)
+end
+"#;
+
+static NEED_BIND: AtomicBool = AtomicBool::new(false);
+/// No grants stored: nothing to bind, so no requests (and no Lua runs) at all.
+static GRANTS_EMPTY: AtomicBool = AtomicBool::new(true);
+static BIND_TRIES: AtomicUsize = AtomicUsize::new(0);
+const BIND_TRY_CAP: usize = 64;
+
+#[inline]
+fn is_bound(army: usize) -> bool { (0..BIND_SLOTS).any(|i| BIND_ARMY[i].load(Ordering::Relaxed) == army) }
+
+/// hook.rs: true once per raised request (capped per battle) -> run BIND_SRC in this state.
+/// Hot path (every lua_gettop): one relaxed load when nothing is pending.
+#[inline(always)]
+pub fn bind_pending() -> bool { NEED_BIND.load(Ordering::Relaxed) }
+
+/// Consume the request (only after hook.rs saw `bm` in this state's globals: the gettop detour
+/// also fires on Lua threads whose globals are not CA's battle environment; 11 Dec slot).
+#[inline(always)]
+pub fn take_bind_request() -> bool {
+    NEED_BIND.load(Ordering::Relaxed) && NEED_BIND.swap(false, Ordering::AcqRel) && BIND_TRIES.fetch_add(1, Ordering::Relaxed) < BIND_TRY_CAP
+}
+
+/// TEST RE: se_attr_classfind(unit_ud_1, class_1, unit_ud_2, class_2, ...) -> offsets where every
+/// given unit holds its class enum (dword): "+off" in the unit (0..0x3a68) and "[+p]+off" one pointer
+/// deep (pointers at unit+0..0x400, 0..0x400 into the target). Armed probe required. Read-only.
+unsafe extern "C" fn se_attr_classfind(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let n = (api.gettop)(l);
+    let mut us: Vec<(usize, u32)> = Vec::new();
+    let mut i = 1;
+    while i + 1 <= n {
+        let u = if (api.type_)(l, i) == 7 { ud_engine((api.touserdata)(l, i) as usize) } else { 0 };
+        let c = (api.tointeger)(l, i + 1) as u32;
+        if u != 0 { us.push((u, c)); }
+        i += 2;
+    }
+    let mut out = Vec::new();
+    if PROBE_ARMED.load(Ordering::Relaxed) && us.len() >= 2 && us.iter().all(|&(u, _)| readable(u, 0x3a68)) {
+        let rd = |a: usize| core::ptr::read_unaligned(a as *const u32);
+        for o in (0..0x3a68usize).step_by(4) {
+            if us.iter().all(|&(u, c)| rd(u + o) == c) { out.push(format!("+{o:#x}")); }
+        }
+        for po in (0..0x400usize).step_by(8) {
+            let ps: Vec<usize> = us.iter().map(|&(u, _)| rq(u + po)).collect();
+            if !ps.iter().all(|&p| p >= 0x10000 && p & 7 == 0 && readable(p, 0x400)) { continue; }
+            for o in (0..0x400usize).step_by(4) {
+                if us.iter().zip(&ps).all(|(&(_, c), &p)| rd(p + o) == c) { out.push(format!("[+{po:#x}]+{o:#x}")); }
+            }
+        }
+    }
+    out.truncate(80);
+    lua::push_str(l, &format!("units={};{}", us.len(), out.join(",")));
+    1
+}
+
+/// TEST RE: se_attr_classscan(ud_1, class_1, ud_2, class_2, ...) -> locations (up to two pointers
+/// deep: unit -> [+a] -> [+b] -> +o, a/b/o in 0..0x400) whose value (dword "d" or byte "b") is equal
+/// for units of one class and different between classes. Armed probe required. Read-only.
+unsafe extern "C" fn se_attr_classscan(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let n = (api.gettop)(l);
+    let mut us: Vec<(usize, u32)> = Vec::new();
+    let mut i = 1;
+    while i + 1 <= n {
+        let u = if (api.type_)(l, i) == 7 { ud_engine((api.touserdata)(l, i) as usize) } else { 0 };
+        if u != 0 { us.push((u, (api.tointeger)(l, i + 1) as u32)); }
+        i += 2;
+    }
+    const W: usize = 0x400;
+    let ok_ptr = |p: usize| p >= 0x10000 && p & 7 == 0 && p < 0x7fff_ffff_0000 && readable(p, W);
+    // a location's values must split exactly like the classes
+    let fits = |vals: &[u32]| {
+        for x in 0..us.len() { for y in x + 1..us.len() {
+            if (us[x].1 == us[y].1) != (vals[x] == vals[y]) { return false; }
+        } }
+        true
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut check = |bases: &[usize], tag: &str, out: &mut Vec<String>| {
+        for o in (0..W).step_by(4) {
+            let d: Vec<u32> = bases.iter().map(|&b| core::ptr::read_unaligned((b + o) as *const u32)).collect();
+            if fits(&d) { out.push(format!("{tag}+{o:#x}d={}", d.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("/"))); }
+            for k in 0..4 {
+                let bv: Vec<u32> = bases.iter().map(|&b| *((b + o + k) as *const u8) as u32).collect();
+                if fits(&bv) && !fits(&d) { out.push(format!("{tag}+{:#x}b={}", o + k, bv.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("/"))); }
+            }
+        }
+    };
+    if PROBE_ARMED.load(Ordering::Relaxed) && us.len() >= 3 && us.iter().all(|&(u, _)| readable(u, 0x3a68)) {
+        // direct fields over the whole unit
+        for o in (0..0x3a68usize - 4).step_by(4) {
+            let d: Vec<u32> = us.iter().map(|&(u, _)| core::ptr::read_unaligned((u + o) as *const u32)).collect();
+            if fits(&d) { out.push(format!("+{o:#x}d")); }
+        }
+        for a in (0..W).step_by(8) {
+            let p1: Vec<usize> = us.iter().map(|&(u, _)| rq(u + a)).collect();
+            if !p1.iter().all(|&p| ok_ptr(p)) { continue; }
+            check(&p1, &format!("[+{a:#x}]"), &mut out);
+            for b in (0..W).step_by(8) {
+                let p2: Vec<usize> = p1.iter().map(|&p| rq(p + b)).collect();
+                if !p2.iter().all(|&p| ok_ptr(p)) { continue; }
+                check(&p2, &format!("[[+{a:#x}]+{b:#x}]"), &mut out);
+                if out.len() > 120 { break; }
+            }
+            if out.len() > 120 { break; }
+        }
+    }
+    out.truncate(120);
+    lua::push_str(l, &format!("units={};{}", us.len(), out.join(",")));
+    1
+}
+
 /// Battle-side read-only natives (registered into battle globals too, see hook.rs).
 pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_ud", se_attr_ud);
@@ -731,6 +927,10 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_find", se_attr_find);
     lua::set_global_fn(l, "se_attr_armies", se_attr_armies);
     lua::set_global_fn(l, "se_attr_bind_ptr", se_attr_bind_ptr);
+    lua::set_global_fn(l, "se_attr_bind", se_attr_bind);
+    lua::set_global_fn(l, "se_attr_unbind", se_attr_unbind);
+    lua::set_global_fn(l, "se_attr_classfind", se_attr_classfind);
+    lua::set_global_fn(l, "se_attr_classscan", se_attr_classscan);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
     lua::set_global_fn(l, "se_attr_units", se_attr_units);
     lua::set_global_fn(l, "se_attr_ledger", se_attr_ledger);
@@ -743,34 +943,118 @@ pub unsafe fn register_battle(l: *mut LuaState) {
 const BIND_SLOTS: usize = 16;
 static BIND_ARMY: [AtomicUsize; BIND_SLOTS] = [const { AtomicUsize::new(0) }; BIND_SLOTS];
 static BIND_BITS: [AtomicU64; BIND_SLOTS] = [const { AtomicU64::new(0) }; BIND_SLOTS];
+/// Bits of "retinue" grants: only units in the commander's own retinue get them.
+static BIND_RET_BITS: [AtomicU64; BIND_SLOTS] = [const { AtomicU64::new(0) }; BIND_SLOTS];
+/// The commander's retinue id at bind time (i64::MIN = unknown -> retinue grants reach nobody).
+static BIND_RET_ID: [AtomicI64; BIND_SLOTS] = [const { AtomicI64::new(i64::MIN) }; BIND_SLOTS];
 
-/// Bits granted to this battle army (0 when it is not bound or has no grant).
+/// Unit class names in the engine's enum order (exe 0x140b502xx parser: inf_mel = 0 ... cav_shk = 5).
+/// 0..8 read from the parser's returns (11 Dec 8:40 PM): inf_mel is its default 0, chariot 8.
+const CLASS_NAMES: [&str; 9] = ["inf_mel", "inf_spr", "inf_pik", "inf_mis", "com", "cav_shk", "cav_mel", "cav_mis", "chariot"];
+fn class_id(name: &str) -> Option<u32> { CLASS_NAMES.iter().position(|&c| c == name).map(|i| i as u32) }
+/// A battle unit's class enum: dword at [[unit+0x60]+0x30]+0x20 (se_attr_classscan, 11 Dec 9:17 PM:
+/// Cao Cao's 10 units read 4/5/6/0/3/4/1/1/0/0, the exact class of each). None when unreadable.
+unsafe fn unit_class(unit: usize) -> Option<u32> {
+    let ok = |p: usize| p >= 0x10000 && p & 7 == 0;
+    if !ok(unit) || !readable(unit + 0x60, 8) { return None; }
+    let p1 = rq(unit + 0x60);
+    if !ok(p1) || !readable(p1 + 0x30, 8) { return None; }
+    let p2 = rq(p1 + 0x30);
+    if !ok(p2) || !readable(p2 + 0x20, 4) { return None; }
+    let c = core::ptr::read_unaligned((p2 + 0x20) as *const u32);
+    (c < CLASS_NAMES.len() as u32).then_some(c)
+}
+/// Per army: up to 4 (class, bits) pairs from class-filtered grants.
+const BIND_CLS_N: usize = 4;
+static BIND_CLS_ID: [[AtomicU64; BIND_CLS_N]; 16] = [const { [const { AtomicU64::new(u64::MAX) }; BIND_CLS_N] }; 16];
+static BIND_CLS_BITS: [[AtomicU64; BIND_CLS_N]; 16] = [const { [const { AtomicU64::new(0) }; BIND_CLS_N] }; 16];
+
+/// A battle unit's retinue id ([[unit+0x58]+0x574], -1 = none); None when unreadable.
+unsafe fn unit_retinue_id(unit: usize) -> Option<i32> {
+    if unit < 0x10000 || !readable(unit + 0x58, 8) { return None; }
+    let rr = rq(unit + 0x58);
+    if rr < 0x10000 || !readable(rr + 0x574, 4) { return None; }
+    Some(core::ptr::read_unaligned((rr + 0x574) as *const i32))
+}
+
+/// The army's commanding general unit is [army+0x240] (6:48 PM probe: Cao Cao); his retinue id,
+/// or None when there is no commander or he has no retinue (-1).
+unsafe fn commander_retinue_id(army: usize) -> Option<i32> {
+    if !readable(army + 0x240, 8) { return None; }
+    let cmd = rq(army + 0x240);
+    if cmd < 0x10000 || cmd & 7 != 0 { return None; }
+    unit_retinue_id(cmd).filter(|&r| r != -1)
+}
+
+/// Bits granted to this unit through its battle army: "all" grants, plus "retinue" grants when
+/// the unit is in the commander's own retinue (0 when the army is not bound or has no grant).
 #[inline]
-fn army_grant_bits(army: usize) -> u64 {
+unsafe fn army_grant_bits(army: usize, unit: usize) -> u64 {
     for i in 0..BIND_SLOTS {
-        if BIND_ARMY[i].load(Ordering::Relaxed) == army { return BIND_BITS[i].load(Ordering::Relaxed); }
+        if BIND_ARMY[i].load(Ordering::Relaxed) == army {
+            let mut b = BIND_BITS[i].load(Ordering::Relaxed);
+            let rb = BIND_RET_BITS[i].load(Ordering::Relaxed);
+            if rb != 0 {
+                let rid = BIND_RET_ID[i].load(Ordering::Relaxed);
+                if rid != i64::MIN && unit_retinue_id(unit).map(|r| r as i64) == Some(rid) { b |= rb; }
+            }
+            if BIND_CLS_BITS[i][0].load(Ordering::Relaxed) != 0 {
+                if let Some(c) = unit_class(unit) {
+                    for k in 0..BIND_CLS_N {
+                        if BIND_CLS_ID[i][k].load(Ordering::Relaxed) == c as u64 { b |= BIND_CLS_BITS[i][k].load(Ordering::Relaxed); }
+                    }
+                }
+            }
+            return b;
+        }
     }
     0
 }
 
 /// Bind a battle army to (side, pos) of the campaign battle: its bits are every stored grant with
-/// that side/pos and filter "all" (retinue / class filters are not resolved in battle yet).
-fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
+/// that side/pos, filter "all" for every unit and filter "retinue" for the commander's retinue
+/// (class filters are not resolved in battle yet). Returns all | retinue bits.
+unsafe fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
     let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
-    let bits = g.iter().filter(|e| e.side == side && e.pos == pos && e.filter == Filter::All).fold(0u64, |m, e| m | (1u64 << e.bit));
+    let mine = |f: &Filter| g.iter().filter(|e| e.side == side && e.pos == pos && e.filter == *f).fold(0u64, |m, e| m | (1u64 << e.bit));
+    let bits = mine(&Filter::All);
+    let ret_bits = mine(&Filter::Retinue);
+    let mut cls: Vec<(u32, u64)> = Vec::new();
+    for e in g.iter().filter(|e| e.side == side && e.pos == pos) {
+        if let Filter::Class(name) = &e.filter {
+            if let Some(c) = class_id(name) {
+                match cls.iter_mut().find(|x| x.0 == c) { Some(x) => x.1 |= 1u64 << e.bit, None => cls.push((c, 1u64 << e.bit)) }
+            }
+        }
+    }
+    cls.truncate(BIND_CLS_N);
+    let cls_bits = cls.iter().fold(0u64, |m, x| m | x.1);
     drop(g);
+    let rid = commander_retinue_id(army).map(|r| r as i64).unwrap_or(i64::MIN);
     let slot = (0..BIND_SLOTS).find(|&i| BIND_ARMY[i].load(Ordering::Relaxed) == army)
         .or_else(|| (0..BIND_SLOTS).find(|&i| BIND_ARMY[i].load(Ordering::Relaxed) == 0));
     if let Some(i) = slot {
         BIND_BITS[i].store(bits, Ordering::Relaxed);
+        BIND_RET_BITS[i].store(ret_bits, Ordering::Relaxed);
+        BIND_RET_ID[i].store(rid, Ordering::Relaxed);
+        for k in 0..BIND_CLS_N {
+            let (c, b) = cls.get(k).map(|x| (x.0 as u64, x.1)).unwrap_or((u64::MAX, 0));
+            BIND_CLS_ID[i][k].store(c, Ordering::Relaxed);
+            BIND_CLS_BITS[i][k].store(b, Ordering::Relaxed);
+        }
+        // index 0 doubles as the "any class grant" flag read on the hot path: keep the pairs packed
         BIND_ARMY[i].store(army, Ordering::Release);
-        if bits != 0 { bump(&GRANT_UNITS); }
+        if bits | ret_bits | cls_bits != 0 { bump(&GRANT_UNITS); }
     } else { bump(&GRANT_NO_LINK); }
-    bits
+    bits | ret_bits | cls_bits
 }
 
 fn unbind_all() {
-    for i in 0..BIND_SLOTS { BIND_ARMY[i].store(0, Ordering::Relaxed); BIND_BITS[i].store(0, Ordering::Relaxed); }
+    for i in 0..BIND_SLOTS {
+        BIND_ARMY[i].store(0, Ordering::Relaxed); BIND_BITS[i].store(0, Ordering::Relaxed);
+        BIND_RET_BITS[i].store(0, Ordering::Relaxed); BIND_RET_ID[i].store(i64::MIN, Ordering::Relaxed);
+        for k in 0..BIND_CLS_N { BIND_CLS_ID[i][k].store(u64::MAX, Ordering::Relaxed); BIND_CLS_BITS[i][k].store(0, Ordering::Relaxed); }
+    }
 }
 
 /// TEST ONLY until the automatic army -> side/pos mapping exists: se_attr_bind_ptr("0x<army>", side, pos)
@@ -1058,7 +1342,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let cqi = (api.tointeger)(l, 1) as u32;
     let key = lua::to_str(l, 2);
-    let side = (api.tointeger)(l, 3) as i32;
+    let side = side_arg(l, 3);
     let pos = (api.tointeger)(l, 4) as i32;
     let filter = if (api.type_)(l, 5) == 4 { parse_filter(&lua::to_str(l, 5)) } else { Some(Filter::All) }; // 4 = LUA_TSTRING
     let ok = (|| {
@@ -1066,6 +1350,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
         let Some(i) = bit_for_key(key.as_bytes()) else { return false };
         if !GRANTABLE[i] || !ON[i].load(Ordering::Relaxed) { return false; }
         let Some(filter) = filter else { return false };
+        if side < 0 { return false; }
         if campaign_is_mp(l) { return false; }
         let mut g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
         let bit = ATTR_BITS[i];
@@ -1073,6 +1358,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
         if g.iter().any(|e| e.cqi == cqi && e.bit == bit && e.side == side && e.pos == pos && e.filter == filter) { return true; }
         if g.len() >= GRANT_CAP { return false; }
         g.push(Grant { cqi, bit, side, pos, filter });
+        GRANTS_EMPTY.store(false, Ordering::Relaxed);
         true
     })();
     bump(if ok { &GRANTS_STORED } else { &GRANTS_REFUSED });
@@ -1081,9 +1367,9 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
 }
 
 /// Set when the battle-side reads exist (all false until that RE is done and tested).
-const LINK_READY: bool = false; // unit -> force (needed by every grant)
-const RETINUE_READY: bool = false;
-const CLASS_READY: bool = false;
+const LINK_READY: bool = true; // unit -> force: auto-bind PASS 11 Dec 8:20 PM (7879618)
+const RETINUE_READY: bool = true; // 11 Dec: retinue grants resolved per army at bind
+const CLASS_READY: bool = true; // 11 Dec: class at [[unit+0x60]+0x30]+0x20
 
 /// se_attr_ready(filter [, key]) -> true only when a grant with this filter (and key, if given)
 /// really applies in battle. segate gates removing a character's old effect on it.
@@ -1107,6 +1393,9 @@ unsafe extern "C" fn se_attr_ready(l: *mut LuaState) -> c_int {
 unsafe extern "C" fn se_attr_force_clear(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     GRANTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    GRANTS_EMPTY.store(true, Ordering::Relaxed);
+    BIND_TRIES.store(0, Ordering::Relaxed);
+    NEED_BIND.store(false, Ordering::Relaxed);
     PROBE.lock().unwrap_or_else(|p| p.into_inner()).clear();
     PROBE_UNITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     for x in SE_ATTR_MB_RING.iter().chain(SE_ATTR_EXP_RING.iter()) { x.store(0, Ordering::Relaxed); }
@@ -1123,9 +1412,9 @@ fn info() -> String {
     let mut s = format!("names={};", NAMES_ON.load(Ordering::Relaxed) as u8);
     for f in 0..N_FEATURES { s.push_str(&format!("{}={};", ATTR_KEYS[f], ON[f].load(Ordering::Relaxed) as u8)); }
     s.push_str(&format!(
-        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={}",
+        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={};bound={};bind_tries={}",
         c(&SE_ATTR_MB_SKIPS), c(&SE_ATTR_EXP_SKIPS), c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
-        GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK),
+        GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK), BOUND_ARMIES.load(Ordering::Relaxed), BIND_TRIES.load(Ordering::Relaxed),
     ));
     if let Some(st) = STATES.get() {
         for f in 0..N_FEATURES { s.push_str(&format!("|{}_state={}", ATTR_KEYS[f], st[f].replace('|', "/"))); }
@@ -1162,8 +1451,8 @@ mod tests {
         assert!(has(1u64 << 63, MARK_SE_UNBREAKABLE));
         assert!(parse_filter("") == Some(Filter::All) && parse_filter("retinue") == Some(Filter::Retinue));
         assert!(parse_filter("cav_shk") == Some(Filter::Class("cav_shk".into())) && parse_filter("a b").is_none());
-        // 11 Dec proof battle: only Steady Ranks and Expendable ship on by default
-        assert_eq!(DEFAULT_ON, [true, false, false, true]);
+        // steady, oathbound, mountain, expendable: only Mountain Born ships off
+        assert_eq!(DEFAULT_ON, [true, true, false, true]);
         assert_eq!(MARK_BITS, [49, 50, 51]);
     }
     /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
