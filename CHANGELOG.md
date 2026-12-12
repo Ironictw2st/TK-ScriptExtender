@@ -29,8 +29,13 @@ must use the same version and the same settings: the new switches are part of th
 - `se_captain_gate_set(faction keys)`: armies of the listed factions can hold a 4th retinue group, and that 4th group can
   only be a captain (mercenary) retinue: 3 generals + 1 captain, 28 units. A 4th general is refused on every add path.
 - The AI's own army planner sees the raised cap for gated factions, so the AI fills the slot by its own decisions.
+- The army panel shows the + (add group) button on a gated army until it has 4 groups; other armies keep the vanilla 3.
+- The Characters tab and the general-appoint list no longer offer a 4th general to a gated army with 3 generals:
+  CONFIRM is greyed out before any gold or deployment is spent. The captain recruit from Retinue Deployment still fills
+  the 4th group.
 - Fix: no crash when a general dies while an army with 4 groups is selected (army panel).
-- Single player only: the gate is refused in MP.
+- Single player only: the native has no MP check of its own; 190E sets the gate only in single player (in MP it sets
+  an empty list, so every army keeps 3 groups).
 
 ### Captain upgrades
 

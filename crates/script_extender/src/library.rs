@@ -171,8 +171,15 @@ unsafe extern "C" fn se_library_open_folder(l: *mut LuaState) -> c_int {
 mod tests {
     use super::*;
 
+    /// APPDATA is process-wide and the test harness runs tests in parallel threads: the lock keeps
+    /// one test at a time inside, and each test gets its own folder (12 Dec: hub_kinds failed 5/5
+    /// in parallel when both tests shared se_lib_test_<pid>).
+    static APPDATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn with_tmp_appdata<F: FnOnce()>(f: F) {
-        let d = std::env::temp_dir().join(format!("se_lib_test_{}", std::process::id()));
+        let _guard = APPDATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = std::thread::current().name().unwrap_or("t").replace("::", "_");
+        let d = std::env::temp_dir().join(format!("se_lib_test_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let old = std::env::var_os("APPDATA");
