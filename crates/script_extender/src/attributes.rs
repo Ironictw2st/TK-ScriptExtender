@@ -930,7 +930,6 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_bind", se_attr_bind);
     lua::set_global_fn(l, "se_attr_unbind", se_attr_unbind);
     lua::set_global_fn(l, "se_attr_classfind", se_attr_classfind);
-    lua::set_global_fn(l, "se_attr_classloc", se_attr_classloc);
     lua::set_global_fn(l, "se_attr_classscan", se_attr_classscan);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
     lua::set_global_fn(l, "se_attr_units", se_attr_units);
@@ -953,39 +952,22 @@ static BIND_RET_ID: [AtomicI64; BIND_SLOTS] = [const { AtomicI64::new(i64::MIN) 
 /// 0..8 read from the parser's returns (11 Dec 8:40 PM): inf_mel is its default 0, chariot 8.
 const CLASS_NAMES: [&str; 9] = ["inf_mel", "inf_spr", "inf_pik", "inf_mis", "com", "cav_shk", "cav_mel", "cav_mis", "chariot"];
 fn class_id(name: &str) -> Option<u32> { CLASS_NAMES.iter().position(|&c| c == name).map(|i| i as u32) }
-/// Where a battle unit keeps its class enum: (pointer offset in the unit or usize::MAX for direct,
-/// dword offset). usize::MAX/MAX = unknown -> class grants reach nobody. Set by se_attr_classloc
-/// (test) until the location is fixed in code.
-static CLASS_PTR: AtomicUsize = AtomicUsize::new(usize::MAX);
-static CLASS_OFF: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// A battle unit's class enum: dword at [[unit+0x60]+0x30]+0x20 (se_attr_classscan, 11 Dec 9:17 PM:
+/// Cao Cao's 10 units read 4/5/6/0/3/4/1/1/0/0, the exact class of each). None when unreadable.
 unsafe fn unit_class(unit: usize) -> Option<u32> {
-    let (po, o) = (CLASS_PTR.load(Ordering::Relaxed), CLASS_OFF.load(Ordering::Relaxed));
-    if o == usize::MAX || unit < 0x10000 { return None; }
-    let base = if po == usize::MAX { unit } else {
-        if !readable(unit + po, 8) { return None; }
-        let p = rq(unit + po);
-        if p < 0x10000 || p & 7 != 0 { return None; }
-        p
-    };
-    if !readable(base + o, 4) { return None; }
-    Some(core::ptr::read_unaligned((base + o) as *const u32))
+    let ok = |p: usize| p >= 0x10000 && p & 7 == 0;
+    if !ok(unit) || !readable(unit + 0x60, 8) { return None; }
+    let p1 = rq(unit + 0x60);
+    if !ok(p1) || !readable(p1 + 0x30, 8) { return None; }
+    let p2 = rq(p1 + 0x30);
+    if !ok(p2) || !readable(p2 + 0x20, 4) { return None; }
+    let c = core::ptr::read_unaligned((p2 + 0x20) as *const u32);
+    (c < CLASS_NAMES.len() as u32).then_some(c)
 }
 /// Per army: up to 4 (class, bits) pairs from class-filtered grants.
 const BIND_CLS_N: usize = 4;
 static BIND_CLS_ID: [[AtomicU64; BIND_CLS_N]; 16] = [const { [const { AtomicU64::new(u64::MAX) }; BIND_CLS_N] }; 16];
 static BIND_CLS_BITS: [[AtomicU64; BIND_CLS_N]; 16] = [const { [const { AtomicU64::new(0) }; BIND_CLS_N] }; 16];
-
-/// TEST: se_attr_classloc(ptr_off or -1, off) -> true. Sets where the unit class is read.
-unsafe extern "C" fn se_attr_classloc(l: *mut LuaState) -> c_int {
-    let Some(api) = lua::api() else { return 0 };
-    if !PROBE_ARMED.load(Ordering::Relaxed) { (api.pushboolean)(l, 0); return 1; }
-    let po = (api.tointeger)(l, 1) as isize;
-    let o = (api.tointeger)(l, 2) as isize;
-    CLASS_PTR.store(if po < 0 { usize::MAX } else { po as usize }, Ordering::Relaxed);
-    CLASS_OFF.store(if o < 0 { usize::MAX } else { o as usize }, Ordering::Relaxed);
-    (api.pushboolean)(l, 1);
-    1
-}
 
 /// A battle unit's retinue id ([[unit+0x58]+0x574], -1 = none); None when unreadable.
 unsafe fn unit_retinue_id(unit: usize) -> Option<i32> {
@@ -1387,7 +1369,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
 /// Set when the battle-side reads exist (all false until that RE is done and tested).
 const LINK_READY: bool = true; // unit -> force: auto-bind PASS 11 Dec 8:20 PM (7879618)
 const RETINUE_READY: bool = true; // 11 Dec: retinue grants resolved per army at bind
-const CLASS_READY: bool = false;
+const CLASS_READY: bool = true; // 11 Dec: class at [[unit+0x60]+0x30]+0x20
 
 /// se_attr_ready(filter [, key]) -> true only when a grant with this filter (and key, if given)
 /// really applies in battle. segate gates removing a character's old effect on it.
