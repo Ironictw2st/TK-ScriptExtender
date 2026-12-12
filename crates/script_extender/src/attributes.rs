@@ -786,6 +786,7 @@ local function bind_all()
 	pcall(function()
 		se_attr_unbind()
 		local pa = bm:local_alliance()
+		if type(pa) ~= "number" then return end -- never guess a side
 		local patk = effect.get_context_value("CcoBattleRoot", "", "SetupContext.IsPlayerAttacker") and true or false
 		local al = bm:alliances()
 		for i = 1, 2 do
@@ -817,6 +818,11 @@ fn is_bound(army: usize) -> bool { (0..BIND_SLOTS).any(|i| BIND_ARMY[i].load(Ord
 
 /// hook.rs: true once per raised request (capped per battle) -> run BIND_SRC in this state.
 /// Hot path (every lua_gettop): one relaxed load when nothing is pending.
+#[inline(always)]
+pub fn bind_pending() -> bool { NEED_BIND.load(Ordering::Relaxed) }
+
+/// Consume the request (only after hook.rs saw `bm` in this state's globals: the gettop detour
+/// also fires on Lua threads whose globals are not CA's battle environment; 11 Dec slot).
 #[inline(always)]
 pub fn take_bind_request() -> bool {
     NEED_BIND.load(Ordering::Relaxed) && NEED_BIND.swap(false, Ordering::AcqRel) && BIND_TRIES.fetch_add(1, Ordering::Relaxed) < BIND_TRY_CAP

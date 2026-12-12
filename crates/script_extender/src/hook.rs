@@ -24,7 +24,7 @@ thread_local! {
 
 unsafe extern "C" fn detour(l: *mut LuaState) -> c_int {
     let lu = l as usize;
-    if lu != 0 && crate::attributes::take_bind_request() {
+    if lu != 0 && crate::attributes::bind_pending() && globals_have_bm(l) && crate::attributes::take_bind_request() {
         // attributes: an unbound battle army was seen; bind from this (Lua) thread. The chunk only
         // acts where CA's `bm` exists, and errors stay inside it.
         IN_HOOK.with(|flag| {
@@ -45,6 +45,17 @@ unsafe extern "C" fn detour(l: *mut LuaState) -> c_int {
         });
     }
     HOOK.get().expect("hook installed").call(l)
+}
+
+/// attributes: does this state's globals table hold CA's battle manager `bm`? Only asked while a
+/// bind request is pending. Globals that are a battle script environment index a plain table, so
+/// no script code runs.
+unsafe fn globals_have_bm(l: *mut LuaState) -> bool {
+    let Some(api) = lua::api() else { return false };
+    (api.getfield)(l, lua::LUA_GLOBALSINDEX, b"bm\0".as_ptr() as *const _);
+    let t = (api.type_)(l, -1);
+    (api.settop)(l, -2);
+    t == 5 // LUA_TTABLE
 }
 
 /// Registry key marking a VM that already has the natives. The registry is shared by every
