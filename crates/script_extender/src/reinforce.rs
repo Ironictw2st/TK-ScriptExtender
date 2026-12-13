@@ -438,8 +438,9 @@ unsafe extern "C" fn se_reinf_entries(l: *mut LuaState) -> c_int {
     1
 }
 
-pub unsafe fn register(l: *mut LuaState) {
-    if !INSTALLED.load(Ordering::SeqCst) { return; } // not installed: no natives, the scripts fall back
+/// Returns false (and registers nothing) when the hooks are not installed (cfg off or install failed).
+pub unsafe fn register(l: *mut LuaState) -> bool {
+    if !INSTALLED.load(Ordering::SeqCst) { return false; } // not installed: no natives, the scripts fall back
     lua::set_global_fn(l, "se_reinf_set_force_mods", se_reinf_set_force_mods);
     lua::set_global_fn(l, "se_reinf_clear_mods", se_reinf_clear_mods);
     lua::set_global_fn(l, "se_reinf_plan", se_reinf_plan);
@@ -449,6 +450,7 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_reinf_move", se_reinf_move);
     lua::set_global_fn(l, "se_reinf_queues", se_reinf_queues);
     lua::set_global_fn(l, "se_reinf_sides", se_reinf_sides);
+    true
 }
 
 // ------------------------------------------------------------------------------------------------

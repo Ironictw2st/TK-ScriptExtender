@@ -22,7 +22,9 @@
 //!    oath_test, which answers yes for an Oathbound unit while its own retinue general is present
 //!    and was never lost (retinue table at [unit+0x80]+0x238, see retinue_general_ok). Writes nothing
 //!    (the engine rewrites the unit's "has B" mask all the time; 11 Dec proof battle).
-//! 4. **Mountain Born** (cfg `attr_mountain_born`, bit 59): the fatigue tick (0x22da460) skips the
+//! 4. **Forest Born** (cfg `attr_forest_born`, bit 59, replaces Mountain Born 11 Dec): a soldier in
+//!    forest gains no fatigue (hook at exe+0x22da692, see install_forest). Old Mountain Born note:
+//!    the fatigue tick (0x22da460) skips the
 //!    uphill multiplier (kv fatigue gradient_shallow / steep / very_steep). 8-byte movss at
 //!    exe+0x22da610 -> jmp to a stub + 3 nops; the stub returns to +0x22da618 or skips to
 //!    +0x22da692 (where esi, the fatigue amount, is used unchanged).
@@ -49,11 +51,11 @@ pub const F_OATH: usize = 1;
 pub const F_MOUNTAIN: usize = 2;
 pub const F_EXPENDABLE: usize = 3;
 pub const N_FEATURES: usize = 4;
-pub const KEYS: [&str; N_FEATURES] = ["attr_steady_ranks", "attr_oathbound", "attr_mountain_born", "attr_expendable"];
+pub const KEYS: [&str; N_FEATURES] = ["attr_steady_ranks", "attr_oathbound", "attr_forest_born", "attr_expendable"];
 /// DB keys (unit_attributes_tables) and their bits, same order as the features. Expendable is
 /// Alex Zhao's (ported with permission): his reused key `mounted_fire` (native bit 29, unused by
 /// vanilla and 190E units, no native test) moves to his bit 56, exactly as his DLL does.
-pub const ATTR_KEYS: [&str; N_FEATURES] = ["190e_steady_ranks", "190e_oathbound", "190e_mountain_born", "mounted_fire"];
+pub const ATTR_KEYS: [&str; N_FEATURES] = ["190e_steady_ranks", "190e_oathbound", "190e_forest_born", "mounted_fire"];
 pub const ATTR_BITS: [u32; N_FEATURES] = [57, 58, 59, 56];
 /// What the parser gives each key natively (48 = unknown; mounted_fire = 29).
 const NATIVE_BITS: [u32; N_FEATURES] = [48, 48, 48, 29];
@@ -87,9 +89,10 @@ const BIT_EXPENDABLE: u32 = 56; // Alex Zhao's Expendable (his remap): no Steady
 static CFG: OnceLock<[bool; N_FEATURES]> = OnceLock::new();
 /// Default per feature when the cfg has no line for it. Steady Ranks and Expendable PASS (proof
 /// battle 11 Dec 6:25 PM); Oathbound PASS in its retinue-general form (6:48 PM: on while the unit's
-/// own general lives, off once he is lost), ON by the user's call (8 PM). Mountain Born stays OFF
-/// (no uphill fatigue exists to cancel; retired for Forest Born). cfg `=0` / `=1` still override.
-const DEFAULT_ON: [bool; N_FEATURES] = [true, true, false, true];
+/// own general lives, off once he is lost), ON by the user's call (8 PM). Forest Born (bit 59, replaced
+/// Mountain Born) PASS 12 Dec 6:04 AM (granted unit stays fresh running in forest, control tires);
+/// ON by the user's call (default on once the game test passes). cfg `=0` / `=1` still override.
+const DEFAULT_ON: [bool; N_FEATURES] = [true, true, true, true];
 /// The cfg value of every feature, read once (install and the sync tag agree for the session).
 pub fn cfg_enabled() -> [bool; N_FEATURES] {
     *CFG.get_or_init(|| core::array::from_fn(|i| {
@@ -146,8 +149,17 @@ unsafe fn rq(p: usize) -> usize { core::ptr::read_unaligned(p as *const usize) }
 /// (force cqi, bit) pairs for the coming battle; side / pos kept for the fallback link.
 /// Which units of the force get the grant (optional 5th arg of se_attr_force_grant).
 #[derive(Clone, PartialEq, Eq)]
-enum Filter { All, Retinue, Class(String) }
+enum Filter { All, Retinue, RetinueAt(u8), Class(String) }
+/// "retinue:<n>" = the retinue of the army's n-th general (0-based, in the army's retinue table
+/// order, which should match the campaign force's character order: checked in game, see
+/// se_attr_unit_bits' ridx). User 12 Dec: a general's own career reaches his own retinue even
+/// when he does not command. "retinue" alone stays the commander's retinue.
+const RETINUE_AT_MAX: u8 = 7;
 fn parse_filter(s: &str) -> Option<Filter> {
+    if let Some(n) = s.strip_prefix("retinue:") {
+        let ok = !n.is_empty() && n.len() <= 2 && n.bytes().all(|b| b.is_ascii_digit()) && (n.len() == 1 || !n.starts_with('0'));
+        return n.parse::<u8>().ok().filter(|&v| ok && v <= RETINUE_AT_MAX).map(Filter::RetinueAt);
+    }
     match s {
         "" | "all" => Some(Filter::All),
         "retinue" => Some(Filter::Retinue),
@@ -931,6 +943,7 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_unbind", se_attr_unbind);
     lua::set_global_fn(l, "se_attr_classfind", se_attr_classfind);
     lua::set_global_fn(l, "se_attr_classscan", se_attr_classscan);
+    lua::set_global_fn(l, "se_attr_unit_bits", se_attr_unit_bits);
     lua::set_global_fn(l, "se_attr_info", se_attr_info);
     lua::set_global_fn(l, "se_attr_units", se_attr_units);
     lua::set_global_fn(l, "se_attr_ledger", se_attr_ledger);
@@ -943,10 +956,12 @@ pub unsafe fn register_battle(l: *mut LuaState) {
 const BIND_SLOTS: usize = 16;
 static BIND_ARMY: [AtomicUsize; BIND_SLOTS] = [const { AtomicUsize::new(0) }; BIND_SLOTS];
 static BIND_BITS: [AtomicU64; BIND_SLOTS] = [const { AtomicU64::new(0) }; BIND_SLOTS];
-/// Bits of "retinue" grants: only units in the commander's own retinue get them.
-static BIND_RET_BITS: [AtomicU64; BIND_SLOTS] = [const { AtomicU64::new(0) }; BIND_SLOTS];
-/// The commander's retinue id at bind time (i64::MIN = unknown -> retinue grants reach nobody).
-static BIND_RET_ID: [AtomicI64; BIND_SLOTS] = [const { AtomicI64::new(i64::MIN) }; BIND_SLOTS];
+/// Per army: up to 4 (retinue id, bits) pairs from "retinue" / "retinue:<n>" grants, packed from
+/// index 0 (bits 0 = unused pair). Only units whose retinue id matches get the bits. An id that
+/// can't be read at bind time is not stored (those grants reach nobody).
+const BIND_RET_N: usize = 4;
+static BIND_RET_BITS: [[AtomicU64; BIND_RET_N]; BIND_SLOTS] = [const { [const { AtomicU64::new(0) }; BIND_RET_N] }; BIND_SLOTS];
+static BIND_RET_ID: [[AtomicI64; BIND_RET_N]; BIND_SLOTS] = [const { [const { AtomicI64::new(i64::MIN) }; BIND_RET_N] }; BIND_SLOTS];
 
 /// Unit class names in the engine's enum order (exe 0x140b502xx parser: inf_mel = 0 ... cav_shk = 5).
 /// 0..8 read from the parser's returns (11 Dec 8:40 PM): inf_mel is its default 0, chariot 8.
@@ -986,17 +1001,48 @@ unsafe fn commander_retinue_id(army: usize) -> Option<i32> {
     unit_retinue_id(cmd).filter(|&r| r != -1)
 }
 
-/// Bits granted to this unit through its battle army: "all" grants, plus "retinue" grants when
-/// the unit is in the commander's own retinue (0 when the army is not bound or has no grant).
+/// The retinue id of the army's n-th general: entry n of the retinue table ([army+0x238], count
+/// [army+0x234], 0x18-byte entries, id at +8). None when unreadable, out of range or -1.
+unsafe fn retinue_id_at(army: usize, n: usize) -> Option<i32> {
+    if !readable(army + RET_COUNT, 4) || !readable(army + RET_TABLE, 8) { return None; }
+    let tab = rq(army + RET_TABLE);
+    let cnt = core::ptr::read_unaligned((army + RET_COUNT) as *const u32) as usize;
+    if tab < 0x10000 || n >= cnt || cnt > 64 || !readable(tab + n * RET_ENTRY + 8, 4) { return None; }
+    Some(core::ptr::read_unaligned((tab + n * RET_ENTRY + 8) as *const i32)).filter(|&r| r != -1)
+}
+
+/// The index of a retinue id in the army's retinue table (test readout).
+unsafe fn retinue_index(army: usize, rid: i32) -> Option<usize> {
+    (0..8).find(|&n| retinue_id_at(army, n) == Some(rid))
+}
+
+/// Pack (retinue id, bits) pairs for one army: ids that couldn't be read (None) are dropped, the
+/// same id twice is merged, at most BIND_RET_N pairs are kept (in first-seen order).
+fn pack_ret_pairs(src: &[(Option<i64>, u64)]) -> Vec<(i64, u64)> {
+    let mut out: Vec<(i64, u64)> = Vec::new();
+    for &(id, bits) in src {
+        let Some(id) = id else { continue };
+        if bits == 0 { continue; }
+        match out.iter_mut().find(|x| x.0 == id) { Some(x) => x.1 |= bits, None => out.push((id, bits)) }
+    }
+    out.truncate(BIND_RET_N);
+    out
+}
+
+/// Bits granted to this unit through its battle army: "all" grants, plus "retinue" /
+/// "retinue:<n>" grants when the unit is in that general's own retinue (0 when the army is not
+/// bound or has no grant).
 #[inline]
 unsafe fn army_grant_bits(army: usize, unit: usize) -> u64 {
     for i in 0..BIND_SLOTS {
         if BIND_ARMY[i].load(Ordering::Relaxed) == army {
             let mut b = BIND_BITS[i].load(Ordering::Relaxed);
-            let rb = BIND_RET_BITS[i].load(Ordering::Relaxed);
-            if rb != 0 {
-                let rid = BIND_RET_ID[i].load(Ordering::Relaxed);
-                if rid != i64::MIN && unit_retinue_id(unit).map(|r| r as i64) == Some(rid) { b |= rb; }
+            if BIND_RET_BITS[i][0].load(Ordering::Relaxed) != 0 {
+                if let Some(r) = unit_retinue_id(unit).filter(|&r| r != -1) {
+                    for k in 0..BIND_RET_N {
+                        if BIND_RET_ID[i][k].load(Ordering::Relaxed) == r as i64 { b |= BIND_RET_BITS[i][k].load(Ordering::Relaxed); }
+                    }
+                }
             }
             if BIND_CLS_BITS[i][0].load(Ordering::Relaxed) != 0 {
                 if let Some(c) = unit_class(unit) {
@@ -1012,13 +1058,14 @@ unsafe fn army_grant_bits(army: usize, unit: usize) -> u64 {
 }
 
 /// Bind a battle army to (side, pos) of the campaign battle: its bits are every stored grant with
-/// that side/pos, filter "all" for every unit and filter "retinue" for the commander's retinue
-/// (class filters are not resolved in battle yet). Returns all | retinue bits.
+/// that side/pos, filter "all" for every unit, "retinue" for the commander's retinue,
+/// "retinue:<n>" for the n-th general's retinue, a class name for that class. Returns all bits.
 unsafe fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
     let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
     let mine = |f: &Filter| g.iter().filter(|e| e.side == side && e.pos == pos && e.filter == *f).fold(0u64, |m, e| m | (1u64 << e.bit));
     let bits = mine(&Filter::All);
-    let ret_bits = mine(&Filter::Retinue);
+    let ret_cmd = mine(&Filter::Retinue);
+    let ret_at: Vec<(u8, u64)> = (0..=RETINUE_AT_MAX).map(|n| (n, mine(&Filter::RetinueAt(n)))).filter(|x| x.1 != 0).collect();
     let mut cls: Vec<(u32, u64)> = Vec::new();
     for e in g.iter().filter(|e| e.side == side && e.pos == pos) {
         if let Filter::Class(name) = &e.filter {
@@ -1030,19 +1077,26 @@ unsafe fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
     cls.truncate(BIND_CLS_N);
     let cls_bits = cls.iter().fold(0u64, |m, x| m | x.1);
     drop(g);
-    let rid = commander_retinue_id(army).map(|r| r as i64).unwrap_or(i64::MIN);
+    let mut src: Vec<(Option<i64>, u64)> = Vec::new();
+    if ret_cmd != 0 { src.push((commander_retinue_id(army).map(|r| r as i64), ret_cmd)); }
+    for &(n, bb) in &ret_at { src.push((retinue_id_at(army, n as usize).map(|r| r as i64), bb)); }
+    let ret = pack_ret_pairs(&src);
+    let ret_bits = ret.iter().fold(0u64, |m, x| m | x.1);
     let slot = (0..BIND_SLOTS).find(|&i| BIND_ARMY[i].load(Ordering::Relaxed) == army)
         .or_else(|| (0..BIND_SLOTS).find(|&i| BIND_ARMY[i].load(Ordering::Relaxed) == 0));
     if let Some(i) = slot {
         BIND_BITS[i].store(bits, Ordering::Relaxed);
-        BIND_RET_BITS[i].store(ret_bits, Ordering::Relaxed);
-        BIND_RET_ID[i].store(rid, Ordering::Relaxed);
+        for k in 0..BIND_RET_N {
+            let (id, bb) = ret.get(k).copied().unwrap_or((i64::MIN, 0));
+            BIND_RET_ID[i][k].store(id, Ordering::Relaxed);
+            BIND_RET_BITS[i][k].store(bb, Ordering::Relaxed);
+        }
         for k in 0..BIND_CLS_N {
             let (c, b) = cls.get(k).map(|x| (x.0 as u64, x.1)).unwrap_or((u64::MAX, 0));
             BIND_CLS_ID[i][k].store(c, Ordering::Relaxed);
             BIND_CLS_BITS[i][k].store(b, Ordering::Relaxed);
         }
-        // index 0 doubles as the "any class grant" flag read on the hot path: keep the pairs packed
+        // index 0 doubles as the "any class / retinue grant" flag read on the hot path: keep the pairs packed
         BIND_ARMY[i].store(army, Ordering::Release);
         if bits | ret_bits | cls_bits != 0 { bump(&GRANT_UNITS); }
     } else { bump(&GRANT_NO_LINK); }
@@ -1052,7 +1106,7 @@ unsafe fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
 fn unbind_all() {
     for i in 0..BIND_SLOTS {
         BIND_ARMY[i].store(0, Ordering::Relaxed); BIND_BITS[i].store(0, Ordering::Relaxed);
-        BIND_RET_BITS[i].store(0, Ordering::Relaxed); BIND_RET_ID[i].store(i64::MIN, Ordering::Relaxed);
+        for k in 0..BIND_RET_N { BIND_RET_BITS[i][k].store(0, Ordering::Relaxed); BIND_RET_ID[i][k].store(i64::MIN, Ordering::Relaxed); }
         for k in 0..BIND_CLS_N { BIND_CLS_ID[i][k].store(u64::MAX, Ordering::Relaxed); BIND_CLS_BITS[i][k].store(0, Ordering::Relaxed); }
     }
 }
@@ -1133,6 +1187,127 @@ core::arch::global_asm!(
     ftring = sym SE_ATTR_FT_RING,
     ftmask = const FT_RING - 1,
 );
+
+// ---- Forest Born (11 Dec): exe+0x22da692 `test esi,esi; jle 0x22da6d9; mov rax,[rdi]` ----
+const RVA_FOREST_SITE: usize = 0x22da692;
+const FOREST_SITE: [u8; 7] = [0x85, 0xf6, 0x7e, 0x43, 0x48, 0x8b, 0x07];
+const RVA_FOREST_BACK: usize = 0x22da699;
+const RVA_FOREST_NOGAIN: usize = 0x22da6d9;
+static SE_ATTR_FB_BACK: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_FB_NOGAIN: AtomicUsize = AtomicUsize::new(0);
+static SE_ATTR_FB_ZEROED: AtomicU64 = AtomicU64::new(0);
+
+/// Called from the stub (volatile registers saved there): 1 when the soldier entity's unit carries
+/// Forest Born (own data bit or army grant).
+extern "C" fn se_attr_fb_has(entity: usize) -> u32 {
+    unsafe {
+        if entity < 0x10000 || !readable(entity + 0x328, 8) { return 0; }
+        let unit = rq(entity + 0x328);
+        if unit < 0x10000 || unit & 7 != 0 || !readable(unit + 0x36f8, 0x30) { return 0; }
+        if has(unit_bits(unit, unit + 0x36f8), ATTR_BITS[F_MOUNTAIN]) {
+            SE_ATTR_FB_ZEROED.fetch_add(1, Ordering::Relaxed);
+            1
+        } else { 0 }
+    }
+}
+
+extern "C" {
+    fn se_attr_fb_entry();
+}
+core::arch::global_asm!(
+    ".globl se_attr_fb_entry",
+    "se_attr_fb_entry:",
+    "cmp qword ptr [rip + {on}], 0",
+    "je 1f",
+    "test esi, esi",
+    "jle 1f",
+    "cmp dword ptr [rdi + 0x274], 0",
+    "jne 1f",
+    // rsp is 16-aligned here (function body: push rdi; sub rsp, 0x40). 7 pushes + 0xa8 = 0xe0.
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "sub rsp, 0xa8",
+    "movups xmmword ptr [rsp + 0x20], xmm0",
+    "movups xmmword ptr [rsp + 0x30], xmm1",
+    "movups xmmword ptr [rsp + 0x40], xmm2",
+    "movups xmmword ptr [rsp + 0x50], xmm3",
+    "movups xmmword ptr [rsp + 0x60], xmm4",
+    "movups xmmword ptr [rsp + 0x70], xmm5",
+    "mov rcx, rdi",
+    "call {has}",
+    "mov dword ptr [rsp + 0x80], eax",
+    "movups xmm0, xmmword ptr [rsp + 0x20]",
+    "movups xmm1, xmmword ptr [rsp + 0x30]",
+    "movups xmm2, xmmword ptr [rsp + 0x40]",
+    "movups xmm3, xmmword ptr [rsp + 0x50]",
+    "movups xmm4, xmmword ptr [rsp + 0x60]",
+    "movups xmm5, xmmword ptr [rsp + 0x70]",
+    "cmp dword ptr [rsp + 0x80], 0",
+    "lea rsp, [rsp + 0xa8]",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "je 1f",
+    "xor esi, esi",
+    "1:",
+    "test esi, esi",
+    "jle 2f",
+    "mov rax, qword ptr [rdi]",
+    "jmp qword ptr [rip + {back}]",
+    "2:",
+    "jmp qword ptr [rip + {nogain}]",
+    on = sym SE_ATTR_MB_ON,
+    has = sym se_attr_fb_has,
+    back = sym SE_ATTR_FB_BACK,
+    nogain = sym SE_ATTR_FB_NOGAIN,
+);
+
+unsafe fn install_forest(b: usize) -> Result<(), String> {
+    use crate::engineguard::{alloc_near, bytes_at, make_executable, write_code_for};
+    let site = b + RVA_FOREST_SITE;
+    match bytes_at::<7>(site) {
+        Some(x) if x == FOREST_SITE => {}
+        Some(x) if x[0] == 0xe9 => return Err(format!("exe+{RVA_FOREST_SITE:#x} is already a jmp: another native mod patched it")),
+        Some(x) => return Err(format!("exe+{RVA_FOREST_SITE:#x} differs ({:02x?})", x)),
+        None => return Err(format!("exe+{RVA_FOREST_SITE:#x} not readable")),
+    }
+    SE_ATTR_FB_BACK.store(b + RVA_FOREST_BACK, Ordering::SeqCst);
+    SE_ATTR_FB_NOGAIN.store(b + RVA_FOREST_NOGAIN, Ordering::SeqCst);
+    let page = alloc_near(site).ok_or("no free page within rel32 reach")?;
+    let mut code = vec![0xff, 0x25, 0, 0, 0, 0]; // jmp [rip+0]
+    code.extend_from_slice(&(se_attr_fb_entry as *const () as u64).to_le_bytes());
+    core::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+    make_executable(page, code.len());
+    let rel = page as i64 - (site as i64 + 5);
+    if rel < i32::MIN as i64 || rel > i32::MAX as i64 { return Err("stub out of rel32 reach".into()); }
+    let mut patch = [0xe9u8, 0, 0, 0, 0, 0x90, 0x90];
+    patch[1..5].copy_from_slice(&(rel as i32).to_le_bytes());
+    write_code_for("attr_forest_born", KEYS[F_MOUNTAIN], site, &patch)
+}
+
+/// TEST: se_attr_unit_bits(unit_ud) -> "own=0x..;all=0x.." (the unit's data bits and data | grant
+/// bits as the hooks see them) or "none". Read-only, no probe arming needed.
+unsafe extern "C" fn se_attr_unit_bits(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let u = if (api.type_)(l, 1) == 7 { ud_engine((api.touserdata)(l, 1) as usize) } else { 0 };
+    let s = if u >= 0x10000 && readable(u + 0x36f8, 0x30) {
+        let rid = unit_retinue_id(u).unwrap_or(-2);
+        let army = if readable(u + 0x80, 8) { rq(u + 0x80) } else { 0 };
+        let ridx = if army >= 0x10000 && rid >= 0 { retinue_index(army, rid).map(|n| n as i64).unwrap_or(-1) } else { -1 };
+        format!("own={:#x};all={:#x};rid={rid};ridx={ridx}", attrs(u + 0x36f8), unit_bits(u, u + 0x36f8))
+    } else { "none".into() };
+    lua::push_str(l, &s);
+    1
+}
 
 unsafe fn install_mountain(b: usize) -> Result<(), String> {
     use crate::engineguard::{alloc_near, bytes_at, make_executable, write_code_for};
@@ -1278,7 +1453,7 @@ pub fn install(t: &Table) {
         if !cfg[f] { continue; }
         states[f] = if f == F_MOUNTAIN {
             // SAFETY: site and the next instruction verified first.
-            match unsafe { install_mountain(b) } { Ok(()) => "installed".into(), Err(e) => format!("inert: {e}") }
+            match unsafe { install_forest(b) } { Ok(()) => "installed".into(), Err(e) => format!("inert: {e}") }
         } else if f == F_EXPENDABLE {
             // SAFETY: site bytes verified first.
             match unsafe { install_expendable(b) } { Ok(()) => "installed".into(), Err(e) => format!("inert: {e}") }
@@ -1336,7 +1511,7 @@ unsafe fn campaign_is_mp(l: *mut LuaState) -> bool {
 
 /// se_attr_force_grant(force_cqi, key, side, pos [, filter]) -> true when stored (or already
 /// stored); false on an unknown key or filter, a full list (256), multiplayer, or key names not
-/// installed. filter: "all" (default), "retinue" (the general's own units) or a unit class key
+/// installed. filter: "all" (default), "retinue" (the commander's own units), "retinue:<n>" (the n-th general's own units, 0-7) or a unit class key
 /// such as "cav_shk". Steady Ranks is never applied to an Expendable unit (bit 56).
 unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
@@ -1381,7 +1556,7 @@ unsafe extern "C" fn se_attr_ready(l: *mut LuaState) -> c_int {
     } else { true };
     let ok = NAMES_ON.load(Ordering::Relaxed) && key_ok && LINK_READY && match f {
         Some(Filter::All) => true,
-        Some(Filter::Retinue) => RETINUE_READY,
+        Some(Filter::Retinue) | Some(Filter::RetinueAt(_)) => RETINUE_READY,
         Some(Filter::Class(_)) => CLASS_READY,
         None => false,
     };
@@ -1412,8 +1587,8 @@ fn info() -> String {
     let mut s = format!("names={};", NAMES_ON.load(Ordering::Relaxed) as u8);
     for f in 0..N_FEATURES { s.push_str(&format!("{}={};", ATTR_KEYS[f], ON[f].load(Ordering::Relaxed) as u8)); }
     s.push_str(&format!(
-        "mb_skips={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={};bound={};bind_tries={}",
-        c(&SE_ATTR_MB_SKIPS), c(&SE_ATTR_EXP_SKIPS), c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
+        "fb_zeroed={};exp_skips={};parsed={};remapped={};steady_ignored={};oath_set={};oath_cleared={};grants={};grants_stored={};grants_refused={};grant_units={};grant_no_link={};bound={};bind_tries={}",
+        c(&SE_ATTR_FB_ZEROED), c(&SE_ATTR_EXP_SKIPS), c(&PARSED), c(&REMAPPED), c(&STEADY_IGNORED), c(&OATH_SET), c(&OATH_CLEARED),
         GRANTS.lock().map(|g| g.len()).unwrap_or(0), c(&GRANTS_STORED), c(&GRANTS_REFUSED), c(&GRANT_UNITS), c(&GRANT_NO_LINK), BOUND_ARMIES.load(Ordering::Relaxed), BIND_TRIES.load(Ordering::Relaxed),
     ));
     if let Some(st) = STATES.get() {
@@ -1451,9 +1626,25 @@ mod tests {
         assert!(has(1u64 << 63, MARK_SE_UNBREAKABLE));
         assert!(parse_filter("") == Some(Filter::All) && parse_filter("retinue") == Some(Filter::Retinue));
         assert!(parse_filter("cav_shk") == Some(Filter::Class("cav_shk".into())) && parse_filter("a b").is_none());
-        // steady, oathbound, mountain, expendable: only Mountain Born ships off
-        assert_eq!(DEFAULT_ON, [true, true, false, true]);
+        // "retinue:<n>": the n-th general's own retinue (user 12 Dec); bad forms are refused
+        assert!(parse_filter("retinue:0") == Some(Filter::RetinueAt(0)) && parse_filter("retinue:2") == Some(Filter::RetinueAt(2)));
+        assert!(parse_filter("retinue:7") == Some(Filter::RetinueAt(7)));
+        for bad in ["retinue:", "retinue:8", "retinue:01", "retinue:-1", "retinue:x", "retinue: 1", "retinue:100"] {
+            assert!(parse_filter(bad).is_none(), "{bad}");
+        }
+        // steady, oathbound, forest, expendable: all four ship on
+        assert_eq!(DEFAULT_ON, [true, true, true, true]);
         assert_eq!(MARK_BITS, [49, 50, 51]);
+    }
+
+    #[test]
+    fn ret_pairs_pack() {
+        // unreadable ids dropped, same id merged, zero bits skipped, at most BIND_RET_N kept
+        let p = pack_ret_pairs(&[(Some(1), 1 << 58), (None, 1 << 57), (Some(3), 1 << 58), (Some(1), 1 << 57), (Some(5), 0)]);
+        assert_eq!(p, vec![(1, (1 << 58) | (1 << 57)), (3, 1 << 58)]);
+        let many: Vec<(Option<i64>, u64)> = (0..6).map(|i| (Some(i), 1u64 << 58)).collect();
+        assert_eq!(pack_ret_pairs(&many).len(), BIND_RET_N);
+        assert!(pack_ret_pairs(&[]).is_empty());
     }
     /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
     /// +0x20, removed-mask at +0x28, struct at details+0x36f8; the asm stubs use the summed offsets.

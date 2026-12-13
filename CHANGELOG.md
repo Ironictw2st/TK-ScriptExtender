@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.50.0-beta.3 (candidate, 13 Dec 2026; = 0.50.0-beta.2 + Forest Born + own-retinue grants)
+
+Multiplayer players must use the same version and the same settings: the attribute switches are part of the MP sync tag.
+
+### Unit attributes (battle)
+
+- **Forest Born** replaces Mountain Born (cfg `attr_forest_born`, default on; `=0` turns it off): a unit with it gains
+  no fatigue in forest. The old `attr_mountain_born` switch is gone.
+- New grant filter `retinue:<n>` = the n-th general's own retinue (0-based, the army's retinue order), so a mod can
+  give a general's retinue an attribute when he is not the commander. `retinue` stays the commander's retinue.
+  190E uses it for Xu Chu's Oathbound.
+
+### Other
+
+- The reinforcement natives log their registration only when the hooks are installed.
+
 ## 0.50.0-beta.2 (11 Dec 2026; pre-release = 0.49.2 + victory points + reinforcement timing + effect gating + captain slot + captain upgrades + attributes)
 
 Victory points, reinforcement timing and effect gating were tested in game on 10-11 Dec (final smoke, DLL md5 69acbc42).

@@ -245,7 +245,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "battle_reinforcement_drag", "battle_elephant_gate", "battle_shieldwall_hold", "battle_shieldwall_width", "battle_charge_hold",
     "battle_turtle_missile_block", "battle_turtle_flank_immunity", "battle_cantabrian",
     "battle_ranged_melee_targets", "battle_ranged_spread_targets",
-    "attr_steady_ranks", "attr_oathbound", "attr_mountain_born", "attr_expendable",
+    "attr_steady_ranks", "attr_oathbound", "attr_forest_born", "attr_expendable",
     "captain_retinue",
 ];
 

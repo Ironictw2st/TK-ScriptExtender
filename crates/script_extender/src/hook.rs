@@ -91,8 +91,9 @@ unsafe fn ensure_battle_safe(l: *mut LuaState) {
     if set { return; }
     (api.pushboolean)(l, 1);
     (api.setfield)(l, lua::LUA_REGISTRYINDEX, key.as_ptr() as *const _);
-    crate::reinforce::register(l);
-    log!("reinforcement natives registered into globals 0x{g:x} (lua_State {:p})", l);
+    if crate::reinforce::register(l) {
+        log!("reinforcement natives registered into globals 0x{g:x} (lua_State {:p})", l);
+    }
 }
 
 /// attributes (11 Dec 2026), same pattern as reinforce's ensure_battle_safe: battle scripts have
