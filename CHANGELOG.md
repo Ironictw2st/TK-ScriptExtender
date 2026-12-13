@@ -11,6 +11,8 @@ Multiplayer players must use the same version and the same settings: the attribu
 - New grant filter `retinue:<n>` = the n-th general's own retinue (0-based, the army's retinue order), so a mod can
   give a general's retinue an attribute when he is not the commander. `retinue` stays the commander's retinue.
   190E uses it for Xu Chu's Oathbound.
+- New grant filter `unit:<key>` = only the battle units with that land unit key (any army a grant binds to), so a mod
+  can give an attribute to chosen unit types by script. 190E uses it for Forest Born on three Shanyue units.
 
 ### Other
 
