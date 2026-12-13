@@ -149,13 +149,20 @@ unsafe fn rq(p: usize) -> usize { core::ptr::read_unaligned(p as *const usize) }
 /// (force cqi, bit) pairs for the coming battle; side / pos kept for the fallback link.
 /// Which units of the force get the grant (optional 5th arg of se_attr_force_grant).
 #[derive(Clone, PartialEq, Eq)]
-enum Filter { All, Retinue, RetinueAt(u8), Class(String) }
+enum Filter { All, Retinue, RetinueAt(u8), Class(String), Unit(String) }
 /// "retinue:<n>" = the retinue of the army's n-th general (0-based, in the army's retinue table
 /// order, which should match the campaign force's character order: checked in game, see
 /// se_attr_unit_bits' ridx). User 12 Dec: a general's own career reaches his own retinue even
 /// when he does not command. "retinue" alone stays the commander's retinue.
 const RETINUE_AT_MAX: u8 = 7;
+/// "unit:<unit key>" = only the battle units of that land/main unit key (user 13 Dec: Forest Born
+/// for 3 Shanyue units by script, not by land_units data). Matched at bind by the unit's type().
+const UNIT_KEY_MAX: usize = 64;
 fn parse_filter(s: &str) -> Option<Filter> {
+    if let Some(k) = s.strip_prefix("unit:") {
+        let ok = !k.is_empty() && k.len() <= UNIT_KEY_MAX && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        return ok.then(|| Filter::Unit(k.to_string()));
+    }
     if let Some(n) = s.strip_prefix("retinue:") {
         let ok = !n.is_empty() && n.len() <= 2 && n.bytes().all(|b| b.is_ascii_digit()) && (n.len() == 1 || !n.starts_with('0'));
         return n.parse::<u8>().ok().filter(|&v| ok && v <= RETINUE_AT_MAX).map(Filter::RetinueAt);
@@ -327,6 +334,7 @@ unsafe fn unit_bits(unit: usize, st: usize) -> u64 {
         NEED_BIND.store(true, Ordering::Relaxed);
     }
     let mut g = if army != 0 { army_grant_bits(army, unit) } else { 0 };
+    g |= unit_key_grant_bits(unit);
     if has(own, BIT_EXPENDABLE) { g &= !(1u64 << ATTR_BITS[F_STEADY]); }
     own | g
 }
@@ -786,6 +794,48 @@ unsafe extern "C" fn se_attr_unbind(l: *mut LuaState) -> c_int {
 
 static BOUND_ARMIES: AtomicUsize = AtomicUsize::new(0);
 
+/// se_attr_unit_keys(side, pos) -> "key1,key2" for the "unit:<key>" grants of that army ("" = none,
+/// so BIND_SRC skips the unit walk). Used by the SE's own battle chunk.
+unsafe extern "C" fn se_attr_unit_keys(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let side = side_arg(l, 1);
+    let pos = (api.tointeger)(l, 2) as i32;
+    let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
+    lua::push_str(l, &unit_keys_for(&g, side, pos).join(","));
+    1
+}
+
+fn unit_keys_for(g: &[Grant], side: i32, pos: i32) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for e in g.iter().filter(|e| e.side == side && e.pos == pos) {
+        if let Filter::Unit(k) = &e.filter { if !v.contains(k) { v.push(k.clone()); } }
+    }
+    v
+}
+
+/// Bits of the "unit:<key>" grants for (side, pos, key).
+fn unit_key_bits(g: &[Grant], side: i32, pos: i32, key: &str) -> u64 {
+    g.iter().filter(|e| e.side == side && e.pos == pos && matches!(&e.filter, Filter::Unit(k) if k == key))
+        .fold(0u64, |m, e| m | (1u64 << e.bit))
+}
+
+/// se_attr_bind_unit(unit_userdata, side, pos, unit_key) -> bits as hex ("" = none or refused).
+/// Called by BIND_SRC for each unit whose type() has a "unit:<key>" grant in that army.
+unsafe extern "C" fn se_attr_bind_unit(l: *mut LuaState) -> c_int {
+    let Some(api) = lua::api() else { return 0 };
+    let unit = if (api.type_)(l, 1) == 7 { ud_engine((api.touserdata)(l, 1) as usize) } else { 0 };
+    let side = side_arg(l, 2);
+    let pos = (api.tointeger)(l, 3) as i32;
+    let key = lua::to_str(l, 4);
+    let bits = if unit != 0 && side >= 0 {
+        let g = GRANTS.lock().unwrap_or_else(|p| p.into_inner());
+        unit_key_bits(&g, side, pos, &key)
+    } else { 0 };
+    let s = if bits != 0 && bind_unit(unit, bits) { bump(&GRANT_UNITS); format!("{bits:x}") } else { String::new() };
+    lua::push_str(l, &s);
+    1
+}
+
 /// Battle bind, run by the SE itself (no 190E Lua, no metatables): when a morale contribution comes
 /// from an army that is not bound, unit_bits raises a request; hook.rs's lua_gettop detour then
 /// runs this chunk on the Lua thread (take_bind_request, capped). It does nothing until CA's lib has
@@ -810,6 +860,17 @@ local function bind_all()
 				local ok, a = pcall(function() return armies:item(j) end)
 				if not ok or not a then break end
 				se_attr_bind(a, side, j - 1)
+				local keys = se_attr_unit_keys and se_attr_unit_keys(side, j - 1) or ""
+				if keys ~= "" then
+					local want = {}
+					for k in string.gmatch(keys, "[^,]+") do want[k] = true end
+					local us = a:units()
+					for k = 1, us:count() do
+						local u = us:item(k)
+						local t = u and u:type()
+						if t and want[t] then se_attr_bind_unit(u, side, j - 1, t) end
+					end
+				end
 			end
 		end
 	end)
@@ -941,6 +1002,8 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_bind_ptr", se_attr_bind_ptr);
     lua::set_global_fn(l, "se_attr_bind", se_attr_bind);
     lua::set_global_fn(l, "se_attr_unbind", se_attr_unbind);
+    lua::set_global_fn(l, "se_attr_unit_keys", se_attr_unit_keys);
+    lua::set_global_fn(l, "se_attr_bind_unit", se_attr_bind_unit);
     lua::set_global_fn(l, "se_attr_classfind", se_attr_classfind);
     lua::set_global_fn(l, "se_attr_classscan", se_attr_classscan);
     lua::set_global_fn(l, "se_attr_unit_bits", se_attr_unit_bits);
@@ -950,6 +1013,38 @@ pub unsafe fn register_battle(l: *mut LuaState) {
     lua::set_global_fn(l, "se_attr_fatigue", se_attr_fatigue);
     lua::set_global_fn(l, "se_attr_probe", se_attr_probe);
     lua::set_global_fn(l, "se_attr_probe_arm", se_attr_probe_arm);
+}
+
+// ---- "unit:<key>" grants in battle: unit pointer -> bits (lock-free, read on hot paths) ----
+const UNIT_SLOTS: usize = 64;
+static UNIT_N: AtomicUsize = AtomicUsize::new(0);
+static UNIT_PTR: [AtomicUsize; UNIT_SLOTS] = [const { AtomicUsize::new(0) }; UNIT_SLOTS];
+static UNIT_BITS: [AtomicU64; UNIT_SLOTS] = [const { AtomicU64::new(0) }; UNIT_SLOTS];
+
+/// Store (or OR into) a unit's bits; false when the table is full.
+fn bind_unit(unit: usize, bits: u64) -> bool {
+    let n = UNIT_N.load(Ordering::Acquire);
+    if let Some(i) = (0..n).find(|&i| UNIT_PTR[i].load(Ordering::Relaxed) == unit) {
+        UNIT_BITS[i].fetch_or(bits, Ordering::Relaxed);
+        return true;
+    }
+    if n >= UNIT_SLOTS { return false; }
+    UNIT_BITS[n].store(bits, Ordering::Relaxed);
+    UNIT_PTR[n].store(unit, Ordering::Relaxed);
+    UNIT_N.store(n + 1, Ordering::Release);
+    true
+}
+
+/// Bits of a unit from "unit:<key>" grants (0 when none; one load when the table is empty).
+#[inline]
+fn unit_key_grant_bits(unit: usize) -> u64 {
+    let n = UNIT_N.load(Ordering::Acquire);
+    (0..n).find(|&i| UNIT_PTR[i].load(Ordering::Relaxed) == unit).map(|i| UNIT_BITS[i].load(Ordering::Relaxed)).unwrap_or(0)
+}
+
+fn unbind_units() {
+    UNIT_N.store(0, Ordering::Release);
+    for i in 0..UNIT_SLOTS { UNIT_PTR[i].store(0, Ordering::Relaxed); UNIT_BITS[i].store(0, Ordering::Relaxed); }
 }
 
 // ---- force grants in battle: army pointer -> granted bits (lock-free, read on hot paths) ----
@@ -1104,6 +1199,7 @@ unsafe fn bind_army(army: usize, side: i32, pos: i32) -> u64 {
 }
 
 fn unbind_all() {
+    unbind_units();
     for i in 0..BIND_SLOTS {
         BIND_ARMY[i].store(0, Ordering::Relaxed); BIND_BITS[i].store(0, Ordering::Relaxed);
         for k in 0..BIND_RET_N { BIND_RET_BITS[i][k].store(0, Ordering::Relaxed); BIND_RET_ID[i][k].store(i64::MIN, Ordering::Relaxed); }
@@ -1511,8 +1607,8 @@ unsafe fn campaign_is_mp(l: *mut LuaState) -> bool {
 
 /// se_attr_force_grant(force_cqi, key, side, pos [, filter]) -> true when stored (or already
 /// stored); false on an unknown key or filter, a full list (256), multiplayer, or key names not
-/// installed. filter: "all" (default), "retinue" (the commander's own units), "retinue:<n>" (the n-th general's own units, 0-7) or a unit class key
-/// such as "cav_shk". Steady Ranks is never applied to an Expendable unit (bit 56).
+/// installed. filter: "all" (default), "retinue" (the commander's own units), "retinue:<n>" (the n-th general's own units, 0-7), "unit:<unit key>" (only units of that
+/// key) or a unit class key such as "cav_shk". Steady Ranks is never applied to an Expendable unit (bit 56).
 unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
     let Some(api) = lua::api() else { return 0 };
     let cqi = (api.tointeger)(l, 1) as u32;
@@ -1545,6 +1641,7 @@ unsafe extern "C" fn se_attr_force_grant(l: *mut LuaState) -> c_int {
 const LINK_READY: bool = true; // unit -> force: auto-bind PASS 11 Dec 8:20 PM (7879618)
 const RETINUE_READY: bool = true; // 11 Dec: retinue grants resolved per army at bind
 const CLASS_READY: bool = true; // 11 Dec: class at [[unit+0x60]+0x30]+0x20
+const UNIT_READY: bool = true; // 13 Dec: "unit:<key>" matched on the battle unit's type() at bind
 
 /// se_attr_ready(filter [, key]) -> true only when a grant with this filter (and key, if given)
 /// really applies in battle. segate gates removing a character's old effect on it.
@@ -1558,6 +1655,7 @@ unsafe extern "C" fn se_attr_ready(l: *mut LuaState) -> c_int {
         Some(Filter::All) => true,
         Some(Filter::Retinue) | Some(Filter::RetinueAt(_)) => RETINUE_READY,
         Some(Filter::Class(_)) => CLASS_READY,
+        Some(Filter::Unit(_)) => UNIT_READY,
         None => false,
     };
     (api.pushboolean)(l, ok as c_int);
@@ -1645,6 +1743,42 @@ mod tests {
         let many: Vec<(Option<i64>, u64)> = (0..6).map(|i| (Some(i), 1u64 << 58)).collect();
         assert_eq!(pack_ret_pairs(&many).len(), BIND_RET_N);
         assert!(pack_ret_pairs(&[]).is_empty());
+    }
+
+    #[test]
+    fn unit_key_filter() {
+        // "unit:<key>" (user 13 Dec: Forest Born for 3 Shanyue units by unit key)
+        assert!(parse_filter("unit:unit_metal_zu_lang_shanyue_bandits") == Some(Filter::Unit("unit_metal_zu_lang_shanyue_bandits".into())));
+        let long = format!("unit:{}", "a".repeat(UNIT_KEY_MAX));
+        assert!(parse_filter(&long).is_some());
+        for bad in ["unit:".to_string(), format!("unit:{}", "a".repeat(UNIT_KEY_MAX + 1)), "unit:a b".into(), "unit:a,b".into(), "unit:a:b".into()] {
+            assert!(parse_filter(&bad).is_none(), "{bad}");
+        }
+        let fb = ATTR_BITS[F_MOUNTAIN];
+        let g = vec![
+            Grant { cqi: 1, bit: fb, side: 0, pos: 0, filter: Filter::Unit("k1".into()) },
+            Grant { cqi: 1, bit: fb, side: 0, pos: 0, filter: Filter::Unit("k2".into()) },
+            Grant { cqi: 2, bit: fb, side: 0, pos: 0, filter: Filter::Unit("k1".into()) },
+            Grant { cqi: 3, bit: fb, side: 1, pos: 0, filter: Filter::Unit("k3".into()) },
+            Grant { cqi: 1, bit: ATTR_BITS[F_STEADY], side: 0, pos: 0, filter: Filter::All },
+        ];
+        assert_eq!(unit_keys_for(&g, 0, 0), vec!["k1".to_string(), "k2".to_string()]);
+        assert_eq!(unit_keys_for(&g, 1, 0), vec!["k3".to_string()]);
+        assert!(unit_keys_for(&g, 0, 1).is_empty());
+        assert_eq!(unit_key_bits(&g, 0, 0, "k1"), 1u64 << fb);
+        assert_eq!(unit_key_bits(&g, 0, 0, "k3"), 0);
+        assert_eq!(unit_key_bits(&g, 1, 0, "k3"), 1u64 << fb);
+        // the unit table: store, OR, look up, full, clear
+        unbind_units();
+        assert_eq!(unit_key_grant_bits(0x1000), 0);
+        assert!(bind_unit(0x1000, 1 << 59) && bind_unit(0x1000, 1 << 57) && bind_unit(0x2000, 1 << 59));
+        assert_eq!(unit_key_grant_bits(0x1000), (1 << 59) | (1 << 57));
+        assert_eq!(unit_key_grant_bits(0x2000), 1 << 59);
+        assert_eq!(unit_key_grant_bits(0x3000), 0);
+        for i in 0..UNIT_SLOTS { bind_unit(0x10000 + i * 8, 1); }
+        assert!(!bind_unit(0x900000, 1));
+        unbind_units();
+        assert_eq!(unit_key_grant_bits(0x1000), 0);
     }
     /// Pins the attribute struct layout read from exe 0xa57340 (11 Dec): has-masks at +0x18 and
     /// +0x20, removed-mask at +0x28, struct at details+0x36f8; the asm stubs use the summed offsets.
