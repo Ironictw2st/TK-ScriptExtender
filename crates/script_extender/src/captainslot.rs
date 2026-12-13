@@ -79,11 +79,21 @@ const RVA_RET_UI_CAPTAIN_ADD: usize = 0x1933c07;
 // swap general (units_panel button_replace -> CharacterReplacementContext): the incoming general is added while
 // the outgoing one still counts, so the captain-only rule must let this caller through (live log 12 Dec).
 const RVA_RET_SWAP_ADD: usize = 0x1a4338a;
+// Swap list (reported 12 Dec on 1 general + 3 captains: "no characters available"): the replacement validity fn 0x141a4f3d0
+// builds a retinue CHANGE SET on the stack (class vtable 0x143460220, ctor 0x1413f50c0, +8 = the real force), removes
+// the outgoing retinue, then asks can_add(change set, incoming units) (call 0x14140e430 -> 0x14140e490, return
+// 0x141a4f5e5) and replays it (0x141422ab0 -> 0x141422590, return 0x141a4f5ee). The change set's vf48 = force groups -
+// removed + added, so a gated 4-group army reads 3 and vanilla can_add refused every candidate.
+const RVA_CHANGESET_VT: usize = 0x3460220;
+const RVA_CHANGESET_CTOR: usize = 0x13f50c0;
+const RVA_SWAP_VALIDITY: usize = 0x1a4f3d0;
+const RVA_SWAP_VALIDITY_END: usize = 0x1a4f6b8;
+const RVA_SWAP_VALIDITY_CANADD: usize = 0x1a4f5e0; // call 0x14140e430 (return 0x141a4f5e5)
 const RVA_RET_UI_DEPLOY_CAN_ADD: usize = 0x1a77188;
 const RVA_ADDSLOT: usize = 0x3149ede;
 const RVA_ADDSLOT_HIDE: usize = 0x3149f15;
 
-const SIGS: [(&str, usize, [u8; 24]); 19] = [
+const SIGS: [(&str, usize, [u8; 24]); 22] = [
     ("max_units", RVA_MAX_UNITS, hex24("4883ec284881c138090000e81008360084c0b90e000000ba")),
     ("has_free_slot", RVA_HAS_FREE_SLOT, hex24("4883ec28488b01ff504883f8030f92c04883c428c3cccccc")),
     ("can_add", RVA_CAN_ADD, hex24("4889742410574883ec20488b018bf2488bf9ff504883f803")),
@@ -101,6 +111,9 @@ const SIGS: [(&str, usize, [u8; 24]); 19] = [
     ("ui_army_tail", RVA_UI_ARMY_TAIL, hex24("488b4708488b4840e8329aa2fe488b88d00b00004885c974")),
     ("ui_add_slot", RVA_ADDSLOT, hex24("83fd03488b6c24387d2d80bf2501000000742484d2742048")),
     ("swap_add_call", RVA_RET_SWAP_ADD - 5, hex24("e8767f9cff488b74247884c07408498bcfe8554bddff488b")),
+    ("changeset_ctor", RVA_CHANGESET_CTOR, hex24("488d0559b106024889510848890133c04889411048894118")),
+    ("swap_validity", RVA_SWAP_VALIDITY, hex24("4889542410555356574154415541564157488d6c24e14881")),
+    ("swap_validity_can_add_call", RVA_SWAP_VALIDITY_CANADD, hex24("e84bee9bff488d4d87e8c2349dff84c0750a8b46080fbae8")),
     ("ui_captain_add_call", RVA_RET_UI_CAPTAIN_ADD - 5, hex24("e8097aadff84c0750432dbeb64488b85d80000004885c074")),
     ("ui_deploy_can_add_call", RVA_RET_UI_DEPLOY_CAN_ADD - 5, hex24("e828669aff84c075040fbaeb060fb74567488d4dff664109")),
 ];
@@ -476,6 +489,31 @@ fn exe_stack_has(va: usize) -> bool {
         .take(4).any(|a| a - base + 0x1_4000_0000 == va)
 }
 
+/// True when one of the first 5 exe return addresses on the stack lies inside [lo, hi) (VAs; swap-list path only).
+#[inline(never)]
+fn exe_stack_in(lo: usize, hi: usize) -> bool {
+    let (base, size) = crate::process::main_module();
+    let mut frames = [core::ptr::null_mut::<c_void>(); 16];
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut()) } as usize;
+    frames[..n].iter().map(|f| *f as usize).filter(|a| *a >= base && *a < base + size)
+        .take(5).any(|a| { let v = a - base + 0x1_4000_0000; v >= lo && v < hi })
+}
+
+/// The real force behind a retinue change set (vtable 0x143460220, +8 = force), or 0.
+unsafe fn changeset_force(holder: usize) -> usize {
+    if holder == 0 || rq(holder) != base() + RVA_CHANGESET_VT { return 0; }
+    let f = rq(holder + 8);
+    if is_force(f) { f } else { 0 }
+}
+
+/// Groups as the holder itself counts them (vf48: for a change set, after its removals and adds).
+unsafe fn holder_groups(holder: usize) -> u32 {
+    let f = rq(rq(holder) + 0x48);
+    if f == 0 { return u32::MAX; }
+    let vf: unsafe extern "system" fn(usize) -> u32 = core::mem::transmute(f);
+    vf(holder)
+}
+
 /// CORE/EXIST callers that may add a general to a gated army whose 3 groups are already character-led.
 fn add_route_allowed() -> bool {
     exe_caller() == exe_va(RVA_RET_UI_CAPTAIN_ADD) || exe_stack_has(exe_va(RVA_RET_SWAP_ADD))
@@ -490,6 +528,18 @@ unsafe extern "system" fn can_add_detour(holder: usize, units: u32) -> u8 {
     C_CALLS.fetch_add(1, Ordering::Relaxed);
     let force = holder_force(holder);
     if force == 0 {
+        // Swap list: a change set of a gated army, asked from the replacement validity only. A swap keeps the group
+        // count and only replaces a general (button_replace is on non-mercenary retinues), so the 4-group / 28-unit
+        // rule of the real army applies to the change set's own counts; the captain-only rule is kept by CORE/EXIST.
+        let cs = changeset_force(holder);
+        if cs != 0 && gated(cs) && exe_stack_in(exe_va(RVA_SWAP_VALIDITY), exe_va(RVA_SWAP_VALIDITY_END)) {
+            let n = holder_groups(holder);
+            let total = holder_units(holder).saturating_add(units);
+            let ok = n < group_cap(cs) && total <= unit_cap_adding(cs, n);
+            note_caller(if ok { "A5swap" } else { "A5swapno" }, cs, ok);
+            if ok && (n >= 3 || total > 21) { C_WIDENED.fetch_add(1, Ordering::Relaxed); }
+            return ok as u8;
+        }
         let orig: FnBU = core::mem::transmute(ORIG_CAN_ADD.load(Ordering::Relaxed));
         return orig(holder, units);
     }
@@ -703,6 +753,8 @@ unsafe fn sig_ok(b: usize) -> Result<(), String> {
         }
     }
     if rq(b + RVA_HOLDER_VT + 0x48) != b + 0x145fa50 { bad.push("holder vtable slot 0x48".into()); }
+    if rq(b + RVA_CHANGESET_VT + 0x48) != b + 0x145fa60 { bad.push("change set vtable slot 0x48".into()); }
+    if rq(b + RVA_CHANGESET_VT + 0x38) != b + 0x145fbb0 { bad.push("change set vtable slot 0x38".into()); }
     if crate::engineguard::bytes_at::<6>(b + RVA_RET3).as_ref() != Some(&[0xb8, 3, 0, 0, 0, 0xc3]) { bad.push("cai ret3 stub".into()); }
     if crate::engineguard::bytes_at::<6>(b + RVA_RET3).as_ref() != Some(&[0xb8, 3, 0, 0, 0, 0xc3]) { bad.push("cai ret3 stub".into()); }
     if bad.is_empty() { Ok(()) } else { Err(format!("signature mismatch: {}", bad.join(", "))) }
@@ -1063,6 +1115,22 @@ mod tests {
             assert_eq!((ret as isize + rel) as usize, want, "{name}");
         }
         assert_eq!(exe_va(RVA_RET_UI_CAPTAIN_ADD), 0x141933c07);
+    }
+
+    #[test]
+    fn swap_list_sigs_match_change_set() {
+        // the replacement validity's can_add call: e8 -> 0x14140e430 (the change set add-character check)
+        let sig = SIGS.iter().find(|x| x.0 == "swap_validity_can_add_call").unwrap();
+        assert_eq!(sig.1, RVA_SWAP_VALIDITY_CANADD);
+        let rel = i32::from_le_bytes([sig.2[1], sig.2[2], sig.2[3], sig.2[4]]) as isize;
+        assert_eq!((RVA_SWAP_VALIDITY_CANADD as isize + 5 + rel) as usize, 0x140e430);
+        // its return address lies inside the validity fn the stack test looks for
+        assert!(RVA_SWAP_VALIDITY < RVA_SWAP_VALIDITY_CANADD + 5 && RVA_SWAP_VALIDITY_CANADD + 5 < RVA_SWAP_VALIDITY_END);
+        // the change set ctor: lea rax,[rip+d] at +0 resolves to the change set vtable
+        let c = SIGS.iter().find(|x| x.0 == "changeset_ctor").unwrap();
+        assert_eq!(&c.2[0..3], &[0x48, 0x8d, 0x05]);
+        let d = i32::from_le_bytes([c.2[3], c.2[4], c.2[5], c.2[6]]) as isize;
+        assert_eq!((RVA_CHANGESET_CTOR as isize + 7 + d) as usize, RVA_CHANGESET_VT);
     }
 
     #[test]
