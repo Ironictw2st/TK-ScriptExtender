@@ -824,6 +824,16 @@ removed and applied again.
 `se_effect_bundle_define`. Since 0.23. Status: verified live (define followed by the stock
 `apply_effect_bundle` returned cleanly).
 
+#### `se.frontend.effect_bundle_define(bundle_key, effects) -> ok, message`
+
+`effect_bundle_define` without a campaign: rewrites an **existing** `effect_bundles` record in the
+global database (the one the frontend reads), so it works on the new-campaign screen. Use it for a
+`frontend_faction_leaders.faction_leader_effect_bundle` record: the leader's effect list then shows
+these effects, formatted by the engine from each effect's own loc and icon. Session only: define again
+on every frontend load. `se.frontend.has("frontend_bundles")` tells whether the DLL supports it. The
+natives `se_effect_bundle_info` / `se_effect_bundle_define` / `se_effect_bundle_restore` accept `nil`
+for the faction argument for the same purpose. Since the build after 0.50.0-beta.3.
+
 #### `se.modify.effect_bundle_restore(bundle_key [, faction_key]) -> ok, message`
 
 Put the stock effect list back. Native `se_effect_bundle_restore`. Since 0.23.

@@ -84,6 +84,7 @@ end
 local CREATOR_NATIVES = { character_name = "se_char_name_set", faction_name = "se_faction_name_set", faction_flag = "se_faction_flag_set", faction_colours = "se_faction_colours_set", custom_portraits = "se_custom_portrait_install", library = "se_library_save", library_hub = "se_library_open_folder", skill_trees = "se_skill_tree_set", custom_skill_trees = "se_custom_skill_tree_define", custom_item_look = "se_custom_item_look", ceo_effects = "se_ceo_fx_set", ceo_effects_add = "se_ceo_fx_add", loc_text = "se_loc_set", character_art = "se_char_art2", character_age = "se_char_birth_get" }
 function se.frontend.has(feature)
 	-- Lua-side helpers: present when this module defines them (the DLL embeds the module)
+	if feature == "frontend_bundles" then return type(se.frontend.effect_bundle_define) == "function" and type(G("se_effect_bundle_define")) == "function" end
 	if feature == "creator_reapply" then
 		return type(se.creator) == "table" and type(se.creator.reapply) == "function" and type(G("se_faction_name_set")) == "function"
 	end
@@ -1862,6 +1863,20 @@ function se.modify.effect_bundle_define(bundle_key, effects, faction_key)
 	return bundle_call("effect_bundle_define(" .. str(bundle_key) .. ")", "se_effect_bundle_define", faction_key, function(fac)
 		return se_effect_bundle_define(fac, bundle_key, spec)
 	end)
+end
+
+-- se.frontend.effect_bundle_define(bundle_key, effects) -> ok, msg   (frontend; also works in campaign)
+--   effect_bundle_define without a campaign: rewrites an EXISTING effect_bundles record in the global DB,
+--   e.g. a frontend_faction_leaders.faction_leader_effect_bundle, so the new-campaign screen lists these
+--   effects (engine-formatted from the effects' own loc and icons). Session only; define again on every
+--   frontend load. Same effects format as se.modify.effect_bundle_define.
+function se.frontend.effect_bundle_define(bundle_key, effects)
+	if type(G("se_effect_bundle_define")) ~= "function" then return false, "native se_effect_bundle_define is not available" end
+	local spec, e0 = effect_spec(effects)
+	if not spec then return false, e0 end
+	local ok, r1, r2 = pcall(G("se_effect_bundle_define"), nil, bundle_key, spec)
+	if not ok then return false, tostring(r1) end
+	return r1 == true, r2
 end
 
 -- se.modify.effect_bundle_swap(bundle_key, remove, add [, faction_key]) -> ok, msg   (SE gate, 10 Dec)

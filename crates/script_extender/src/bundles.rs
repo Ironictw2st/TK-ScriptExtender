@@ -18,6 +18,8 @@
 //!
 //! spec = "effect_key|scope_key|value;effect_key|scope_key|value;..."
 //! se_effect_bundle_info(q_faction, key) -> count, dump:string | nil, msg
+//! q_faction may be nil for info / define / restore: the global DB is used (works in the frontend,
+//!     e.g. for a frontend_faction_leaders.faction_leader_effect_bundle record).
 //! se_effect_bundle_define(q_faction, key, spec) -> ok, msg   rewrite the DB record's list (this
 //!     process only; every later stock apply_effect_bundle of that key uses it, on any holder)
 //! se_effect_bundle_restore(q_faction, key) -> ok, msg        put the stock list back
@@ -46,6 +48,9 @@ struct Engine {
     faction_apply: unsafe extern "C" fn(*mut c_void, *mut c_void),
     custom_dtor: unsafe extern "C" fn(*mut c_void),
     effects_dtor: unsafe extern "C" fn(*mut c_void),
+    /// FUN_142e28a40: returns the global game root (`mov rax,[rip+..]; ret`); root+0x2a8 = the DB
+    /// manager the frontend CCOs read (FUN_1430d1c40 / FUN_1430d30a0 -> frontend_faction_leaders getter).
+    db_root_get: unsafe extern "C" fn() -> usize,
 }
 
 /// Stock (count, data) of every record rewritten by se_effect_bundle_define, keyed by record.
@@ -73,6 +78,7 @@ pub fn init(t: &Table) {
             faction_apply: core::mem::transmute(t.get("faction_bundle_apply")),
             custom_dtor: core::mem::transmute(t.get("bundle_custom_dtor")),
             effects_dtor: core::mem::transmute(t.get("bundle_effects_dtor")),
+            db_root_get: core::mem::transmute(t.get("db_root_get")),
         }
     };
     let _ = ENGINE.set(e);
@@ -155,8 +161,25 @@ unsafe fn db_of(e: &Engine, l: *mut LuaState, faction_idx: c_int) -> Result<(usi
     Ok((faction, db))
 }
 
+/// The DB manager without a campaign: the global game root's +0x2a8, the one the frontend reads
+/// (frontend_faction_leaders, and the leader bundle records behind FactionLeaderEffectBundleContext).
+unsafe fn global_db(e: &Engine) -> Result<*mut c_void, String> {
+    let root = (e.db_root_get)();
+    if root == 0 || !readable(root + 0x2a8, 8) { return Err("no game root".into()); }
+    let db = rq(root + 0x2a8);
+    if db == 0 || !readable(db + 0x161ea, 1) { return Err("no database manager on the game root".into()); }
+    Ok(db as *mut c_void)
+}
+
+/// DB of the faction at `idx`, or the global DB when that argument is nil (frontend use).
+unsafe fn db_or_global(e: &Engine, l: *mut LuaState, idx: c_int) -> Result<*mut c_void, String> {
+    let api = lua::api().ok_or("lua api missing")?;
+    if (api.type_)(l, idx) <= 0 { return global_db(e); }
+    Ok(db_of(e, l, idx)?.1)
+}
+
 unsafe fn bundle_record(e: &Engine, l: *mut LuaState, faction_idx: c_int, key: &str) -> Result<usize, String> {
-    let (_, db) = db_of(e, l, faction_idx)?;
+    let db = db_or_global(e, l, faction_idx)?;
     let table = (e.table)(db);
     if table.is_null() { return Err("effect_bundles table missing".into()); }
     let rec = with_string(e, key, |sp| (e.record_base)(table, sp)) as usize;
@@ -278,7 +301,7 @@ unsafe extern "C" fn se_effect_bundle_define(l: *mut LuaState) -> c_int {
     let r: Result<String, String> = (|| {
         let e = ENGINE.get().ok_or("engine table missing")?;
         if key.is_empty() { return Err("bundle key is empty".into()); }
-        let (_, db) = db_of(e, l, 1)?;
+        let db = db_or_global(e, l, 1)?;
         let rec = bundle_record(e, l, 1, &key)?;
         let list = parse_spec(e, db, &spec)?;
         let old_count = rd(rec + 0x3c);
