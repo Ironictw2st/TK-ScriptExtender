@@ -14,6 +14,19 @@
 //! so the units come in at the new spot. The engine's countdown text does NOT follow +0x58: the UI
 //! script shows its own.
 //!
+//! Side switching (12 Dec, user bug "reinforcements stuck on the border"): the engine places the arriving
+//! units from E+0x18 along the vector E+0x20 (x,z), up to E+0x3C metres (exe 0x142306EEB..0x142306F02; the
+//! spawn heading is atan2 of the same vector, exe 0x1430621B1). Probe 12 Dec 8:30 PM (engine values of two
+//! entries): E+0x20 runs ALONG the edge ((0,-1) on the west side, (-1,0) on the north side); the zone record
+//! E+0x30 (0x24 bytes, copied by exe 0x142337C60) holds a point 15 m outside and 80 m along, then at +0x44 the
+//! same along-edge vector and at +0x4C the side's INWARD normal. Moving only E+0x18 to ANOTHER side left all
+//! of them on the old side: the units came in 8 m and stood strung along the new edge (what the user saw).
+//! place() turns E+0x20 and, with mode bit 2, the zone point and both zone vectors by the same quarter turn
+//! that takes the old side's inward normal to the new side's; turned west values equal the engine's own
+//! north values. Mode 3 is the one to use (mode 1 alone still left the units on the edge in the probe).
+//! Same-side moves keep the engine's own vector (written back unchanged), as before.
+//! Offsets are our own probe/RE notes (190E PROBES_1210.md + this file); nothing from private engine docs.
+//!
 //! Passive unless a script calls the natives (SP only: the 190E scripts never call them in MP).
 //! script_extender.cfg `battle_reinforcement_drag` (default 1; 0 = no hooks).
 
@@ -49,8 +62,14 @@ const SPREAD_RAD: f32 = 0.35;     // ~20 degrees between armies that would share
 const OWNER_DELAY: usize = 0x58;
 const OWNER_ENTRY: usize = 0x80;
 const ENTRY_XZ: usize = 0x18;
+const ENTRY_LINE: usize = 0x20;   // (x,z) unit queue direction from E+0x18, along the edge (probe 12 Dec)
+const ZONE_XZ: usize = 0x30;      // zone record: x,z ...
+const ZONE_VECS: [usize; 2] = [0x44, 0x4C]; // two (x,z) slots in the zone record, turned only if unit length
 const MATCH_DIST: f32 = 2.0;
 const MAX_OWNERS: usize = 64;
+/// se_reinf_sides(mode): 0 = old behaviour (position only), 1 = turn the line on a side switch (default
+/// once a script asks), 3 = also move/turn the zone record (tested 12 Dec: what the 190E script asks for).
+static SIDES_MODE: AtomicUsize = AtomicUsize::new(0);
 
 static ORIG_BUILD: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -62,13 +81,19 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
 struct Plan { ox: f32, oz: f32, nx: f32, nz: f32, delay: f32 }
 
+/// The engine's own values of an entry, taken before our first write (so every move is computed from them
+/// and a move back restores them exactly).
+#[derive(Clone, Copy)]
+struct Orig { e: usize, p: [f32; 2], line: [f32; 2], line_ok: bool, zone: [f32; 2], vecs: [[f32; 2]; 2], vec_ok: [bool; 2], zone_moved: bool }
+
 struct State {
+    origs: Vec<Orig>,
     mods: Vec<(u32, f32, f32)>,       // (force cqi, percent, flat seconds)
     plans: Vec<Plan>,
     owners: Vec<(usize, usize)>,       // (owner, entry) seen by the update hook this battle
     bound: Vec<usize>,                 // entries found from the battle UI's marker ids (deployment)
 }
-static STATE: Mutex<State> = Mutex::new(State { mods: Vec::new(), plans: Vec::new(), owners: Vec::new(), bound: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State { origs: Vec::new(), mods: Vec::new(), plans: Vec::new(), owners: Vec::new(), bound: Vec::new() });
 
 fn state() -> std::sync::MutexGuard<'static, State> { STATE.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -111,6 +136,74 @@ unsafe fn spread_angle(r: usize) {
     log!("reinforce: army record 0x{r:x} shares angle {a:.3} with {same} other(s) -> {n:.3}");
 }
 
+// ------------------------------------------------------------------------------------------------
+// side switching (pure math: unit-tested below)
+// ------------------------------------------------------------------------------------------------
+
+/// side of the map square a point sits on: 0 = -x, 1 = +x, 2 = -z, 3 = +z
+fn side(x: f32, z: f32) -> u8 { if x.abs() >= z.abs() { if x < 0.0 { 0 } else { 1 } } else if z < 0.0 { 2 } else { 3 } }
+/// inward normal of a side
+fn inward(s: u8) -> [f32; 2] { match s { 0 => [1.0, 0.0], 1 => [-1.0, 0.0], 2 => [0.0, 1.0], _ => [0.0, -1.0] } }
+/// the turn (cos, sin) that takes unit vector a onto unit vector b
+fn turn_between(a: [f32; 2], b: [f32; 2]) -> (f32, f32) { (a[0] * b[0] + a[1] * b[1], a[0] * b[1] - a[1] * b[0]) }
+fn turn(v: [f32; 2], (c, s): (f32, f32)) -> [f32; 2] { [c * v[0] - s * v[1], s * v[0] + c * v[1]] }
+fn unit(v: [f32; 2]) -> bool { let l = (v[0] * v[0] + v[1] * v[1]).sqrt(); l.is_finite() && (l - 1.0).abs() < 0.05 }
+/// the values an entry should get when moved from its original spot to (nx, nz)
+fn moved_values(o: &Orig, nx: f32, nz: f32, mode: usize) -> (Option<[f32; 2]>, Option<([f32; 2], [Option<[f32; 2]>; 2])>) {
+    let (s0, s1) = (side(o.p[0], o.p[1]), side(nx, nz));
+    let t = turn_between(inward(s0), inward(s1));
+    let line = if mode & 1 != 0 && o.line_ok { Some(turn(o.line, t)) } else { None };
+    let zone = if mode & 2 != 0 && s0 != s1 {
+        let d = turn([o.zone[0] - o.p[0], o.zone[1] - o.p[1]], t);
+        Some(([nx + d[0], nz + d[1]], [0, 1].map(|k| if o.vec_ok[k] { Some(turn(o.vecs[k], t)) } else { None })))
+    } else { None };
+    (line, zone)
+}
+
+unsafe fn rf2(a: usize) -> [f32; 2] { [rf(a), rf(a + 4)] }
+unsafe fn wf2(a: usize, v: [f32; 2]) { wf(a, v[0]); wf(a + 4, v[1]); }
+
+/// Move entry e to (nx, nz). Takes the engine's values first time; with SIDES_MODE on, a move to another
+/// side also turns the unit line (and, mode 3, the zone); a move back restores the engine's values.
+unsafe fn place(e: usize, nx: f32, nz: f32) {
+    if !readable(e, 0x60) { return; }
+    let mode = SIDES_MODE.load(Ordering::Relaxed);
+    let o = {
+        let mut st = state();
+        match st.origs.iter().find(|o| o.e == e) {
+            Some(o) => *o,
+            None => {
+                let vecs = [rf2(e + ZONE_VECS[0]), rf2(e + ZONE_VECS[1])];
+                let o = Orig { e, p: rf2(e + ENTRY_XZ), line: rf2(e + ENTRY_LINE), line_ok: unit(rf2(e + ENTRY_LINE)),
+                    zone: rf2(e + ZONE_XZ), vecs, vec_ok: [unit(vecs[0]), unit(vecs[1])], zone_moved: false };
+                let dump: Vec<String> = (0..24).map(|i| format!("{:.3}", rf(e + i * 4))).collect();
+                log!("reinforce: entry 0x{e:x} engine values (floats +0..+0x5c): {}", dump.join(" "));
+                if st.origs.len() < MAX_OWNERS { st.origs.push(o); }
+                o
+            }
+        }
+    };
+    wf2(e + ENTRY_XZ, [nx, nz]);
+    if mode == 0 { return; }
+    let (line, zone) = moved_values(&o, nx, nz, mode);
+    if let Some(l) = line { wf2(e + ENTRY_LINE, l); }
+    match zone {
+        Some((zp, vs)) => {
+            wf2(e + ZONE_XZ, zp);
+            for k in 0..2 { if let Some(v) = vs[k] { wf2(e + ZONE_VECS[k], v); } }
+            let mut st = state();
+            if let Some(m) = st.origs.iter_mut().find(|m| m.e == e) { m.zone_moved = true; }
+        }
+        None if o.zone_moved => {
+            wf2(e + ZONE_XZ, o.zone);
+            for k in 0..2 { if o.vec_ok[k] { wf2(e + ZONE_VECS[k], o.vecs[k]); } }
+            let mut st = state();
+            if let Some(m) = st.origs.iter_mut().find(|m| m.e == e) { m.zone_moved = false; }
+        }
+        None => {}
+    }
+}
+
 fn near(ax: f32, az: f32, bx: f32, bz: f32) -> bool { (ax - bx).abs() <= MATCH_DIST && (az - bz).abs() <= MATCH_DIST }
 
 // ------------------------------------------------------------------------------------------------
@@ -140,17 +233,15 @@ unsafe extern "C" fn update_detour(owner: P, a2: U, a3: U, a4: U) -> U {
         let _g = crate::crash::enter_quiet("reinforce_update");
         let e = rq(o + OWNER_ENTRY);
         if e != 0 && readable(e + ENTRY_XZ, 8) {
-            let mut st = state();
-            if !st.owners.iter().any(|&(w, _)| w == o) && st.owners.len() < MAX_OWNERS { st.owners.push((o, e)); }
-            if !st.plans.is_empty() {
-                let (x, z) = (rf(e + ENTRY_XZ), rf(e + ENTRY_XZ + 4));
-                if let Some(p) = st.plans.iter().find(|p| near(x, z, p.ox, p.oz) || near(x, z, p.nx, p.nz)).copied() {
-                    if !near(x, z, p.nx, p.nz) {
-                        wf(e + ENTRY_XZ, p.nx);
-                        wf(e + ENTRY_XZ + 4, p.nz);
-                    }
-                    if p.delay >= 0.0 && rf(o + OWNER_DELAY) != p.delay { wf(o + OWNER_DELAY, p.delay); }
-                }
+            let (x, z) = (rf(e + ENTRY_XZ), rf(e + ENTRY_XZ + 4));
+            let plan = {
+                let mut st = state();
+                if !st.owners.iter().any(|&(w, _)| w == o) && st.owners.len() < MAX_OWNERS { st.owners.push((o, e)); }
+                st.plans.iter().find(|p| near(x, z, p.ox, p.oz) || near(x, z, p.nx, p.nz)).copied()
+            };
+            if let Some(p) = plan {
+                if !near(x, z, p.nx, p.nz) { place(e, p.nx, p.nz); }
+                if p.delay >= 0.0 && rf(o + OWNER_DELAY) != p.delay { wf(o + OWNER_DELAY, p.delay); }
             }
         }
     }
@@ -232,8 +323,7 @@ unsafe extern "C" fn se_reinf_plan(l: *mut LuaState) -> c_int {
         if !readable(e + ENTRY_XZ, 8) || rq(o + OWNER_ENTRY) != e { continue; }
         let (x, z) = (rf(e + ENTRY_XZ), rf(e + ENTRY_XZ + 4));
         if near(x, z, p.ox, p.oz) || near(x, z, p.nx, p.nz) {
-            wf(e + ENTRY_XZ, p.nx);
-            wf(e + ENTRY_XZ + 4, p.nz);
+            place(e, p.nx, p.nz);
             if p.delay >= 0.0 { wf(o + OWNER_DELAY, p.delay); }
             hit += 1;
         }
@@ -249,7 +339,18 @@ unsafe extern "C" fn se_reinf_reset(_l: *mut LuaState) -> c_int {
     st.owners.clear();
     if let Ok(mut v) = QUEUES.lock() { v.clear(); }
     st.bound.clear();
+    st.origs.clear();
     0
+}
+
+/// se_reinf_sides(mode) -> 1: set the side-switch mode (0 off, 1 turn the unit line, 3 also the zone).
+/// Its presence tells the battle UI that a drop on another side is safe.
+unsafe extern "C" fn se_reinf_sides(l: *mut LuaState) -> c_int {
+    let m = arg_f(l, 1);
+    let m = if m.is_finite() && m >= 0.0 { (m as usize) & 3 } else { 1 };
+    SIDES_MODE.store(m, Ordering::Relaxed);
+    if let Some(api) = lua::api() { (api.pushinteger)(l, 1); }
+    1
 }
 
 fn at(e: usize, x: f32, z: f32) -> bool {
@@ -317,8 +418,7 @@ unsafe extern "C" fn se_reinf_move(l: *mut LuaState) -> c_int {
     for e in es {
         if !readable(e + ENTRY_XZ, 8) { continue; }
         if near(rf(e + ENTRY_XZ), rf(e + ENTRY_XZ + 4), x, z) {
-            wf(e + ENTRY_XZ, nx);
-            wf(e + ENTRY_XZ + 4, nz);
+            place(e, nx, nz);
             hit += 1;
         }
     }
@@ -348,6 +448,7 @@ pub unsafe fn register(l: *mut LuaState) {
     lua::set_global_fn(l, "se_reinf_bind", se_reinf_bind);
     lua::set_global_fn(l, "se_reinf_move", se_reinf_move);
     lua::set_global_fn(l, "se_reinf_queues", se_reinf_queues);
+    lua::set_global_fn(l, "se_reinf_sides", se_reinf_sides);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -399,5 +500,75 @@ pub fn install(t: &Table) {
     match unsafe { install_inner(t.base()) } {
         Ok(()) => { INSTALLED.store(true, Ordering::SeqCst); log!("reinforcements: installed (setup build exe+{RVA_BUILD:#x}, retinue update exe+{RVA_UPDATE:#x})") }
         Err(e) => log!("reinforcements: inert: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn o(p: [f32; 2], line: [f32; 2], zone: [f32; 2]) -> Orig {
+        Orig { e: 1, p, line, line_ok: unit(line), zone, vecs: [line, [0.0, 0.0]], vec_ok: [unit(line), false], zone_moved: false }
+    }
+    fn close(a: [f32; 2], b: [f32; 2]) -> bool { (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4 }
+    #[test]
+    fn sides() {
+        assert_eq!(side(-626.0, -185.0), 0); assert_eq!(side(626.0, 10.0), 1);
+        assert_eq!(side(100.0, -700.0), 2); assert_eq!(side(-50.0, 700.0), 3);
+    }
+    #[test]
+    fn same_side_keeps_line() {
+        let w = o([-626.0, -185.0], [0.0, 1.0], [-640.0, -265.0]);
+        let (l, z) = moved_values(&w, -626.0, 215.0, 3);
+        assert!(close(l.unwrap(), [0.0, 1.0])); assert!(z.is_none());
+    }
+    #[test]
+    fn west_dump_turns_into_the_engines_north_values() {
+        // probe 12 Dec: west entry (-625.6,-185.3) line (0,-1), zone (-640.6,-265.3), +0x44 (0,-1), +0x4C (1,0);
+        // the engine's own north entry (-185.3,625.6): line (-1,0), zone = entry + (-80,15), +0x44 (-1,0), +0x4C (0,-1)
+        let w = Orig { e: 1, p: [-625.573, -185.334], line: [0.0, -1.0], line_ok: true, zone: [-640.573, -265.334],
+            vecs: [[0.0, -1.0], [1.0, 0.0]], vec_ok: [true, true], zone_moved: false };
+        let (l, z) = moved_values(&w, -185.334, 625.573, 3);
+        assert!(close(l.unwrap(), [-1.0, 0.0]), "{l:?}");
+        let (zp, vs) = z.unwrap();
+        assert!((zp[0] - (-265.334)).abs() < 1e-3 && (zp[1] - 640.573).abs() < 1e-3, "{zp:?}");
+        assert!(close(vs[0].unwrap(), [-1.0, 0.0]) && close(vs[1].unwrap(), [0.0, -1.0]), "{vs:?}");
+        let (l1, z1) = moved_values(&w, -185.334, 625.573, 1);    // mode 1: line only, zone stays
+        assert!(close(l1.unwrap(), [-1.0, 0.0])); assert!(z1.is_none());
+    }
+    #[test]
+    fn every_side_pair_keeps_the_vector_along_the_edge() {
+        for s0 in 0..4u8 { for s1 in 0..4u8 {
+            let p0 = inward(s0).map(|v| -626.0 * v);            // a point on side s0
+            let p1 = inward(s1).map(|v| -626.0 * v);
+            let n0 = inward(s0);
+            let along0 = [-n0[1], n0[0]];                         // a vector along side s0
+            let w = o(p0, along0, p0);
+            let (l, _) = moved_values(&w, p1[0], p1[1], 1);
+            let (l, n1) = (l.unwrap(), inward(s1));
+            assert!((l[0] * n1[0] + l[1] * n1[1]).abs() < 1e-4, "{s0}->{s1} not along: {l:?}");
+            assert!(close(l, [-n1[1], n1[0]]), "{s0}->{s1} same handedness");
+        } }
+    }
+    #[test]
+    fn opposite_side_reverses() {
+        let w = o([-626.0, 0.0], [0.0, 1.0], [-640.0, 0.0]);
+        let (l, z) = moved_values(&w, 626.0, 0.0, 3);
+        assert!(close(l.unwrap(), [0.0, -1.0]));
+        assert!(close(z.unwrap().0, [640.0, 0.0]));
+    }
+    #[test]
+    fn inward_normal_maps_to_inward_normal() {
+        for s0 in 0..4u8 { for s1 in 0..4u8 {
+            let t = turn_between(inward(s0), inward(s1));
+            assert!(close(turn(inward(s0), t), inward(s1)), "{s0}->{s1}");
+        } }
+    }
+    #[test]
+    fn mode_0_and_bad_line() {
+        let w = o([-626.0, -185.0], [0.0, 1.0], [-640.0, -265.0]);
+        let (l, z) = moved_values(&w, 0.0, 626.0, 0); assert!(l.is_none() && z.is_none());
+        let bad = o([-626.0, -185.0], [3.0, 0.0], [-640.0, -265.0]);
+        let (l, _) = moved_values(&bad, 0.0, 626.0, 1); assert!(l.is_none());
+        let (_, z) = moved_values(&w, 0.0, 626.0, 1); assert!(z.is_none(), "zone only with mode bit 2");
     }
 }
