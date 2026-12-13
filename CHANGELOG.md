@@ -23,6 +23,9 @@ must use the same version and the same settings: the new switches are part of th
 - Passive unless a script calls them. Single player only (190E never calls them in MP).
 - 190 Expanded uses them for its reinforcement timers: 30 s plus a delay for dragging the entry point, the engine's own
   delay for ambushes, the fastest arrival for armies that share an entry, and a 100 m margin from the map corner.
+- `se_reinf_sides(mode)`: when a drag moves the entry point to another side of the map, mode 1 turns the unit line to
+  the new edge and mode 3 also turns the walk-in zone, so units march onto the field instead of standing on the edge.
+  Mode 0 (default) keeps the old behaviour; a move back to the first side restores the engine's values. 190E uses mode 3.
 
 ### Captain slot (cfg `captain_retinue`; only for factions a mod gates in)
 
@@ -34,6 +37,10 @@ must use the same version and the same settings: the new switches are part of th
   CONFIRM is greyed out before any gold or deployment is spent. The captain recruit from Retinue Deployment still fills
   the 4th group.
 - Fix: no crash when a general dies while an army with 4 groups is selected (army panel).
+- Fix: Swap on a general of a full gated army (3 generals, with or without the captain) no longer crashes and
+  replaces the general as expected (charged once).
+- Fix: the Swap list on a full gated army (1 general + 3 captains) lists characters again: the replacement check now
+  counts 4 groups on a gated army.
 - Single player only: the native has no MP check of its own; 190E sets the gate only in single player (in MP it sets
   an empty list, so every army keeps 3 groups).
 
