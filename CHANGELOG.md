@@ -15,6 +15,10 @@ Multiplayer players must use the same version and the same settings: the attribu
 ### Other
 
 - The reinforcement natives log their registration only when the hooks are installed.
+- Optional companion DLLs (cfg `companions = name.dll:sha256, ...`): a native add-on next to the script extender is
+  loaded only when the cfg names it with its exact SHA-256 and it exports `se_companion_init`; anything else is logged
+  and skipped. A companion can register Lua natives (campaign and battle) and feeds its settings into the MP sync tag,
+  so players with different companions never share a lobby. With no `companions` line nothing changes.
 
 ## 0.50.0-beta.2 (11 Dec 2026; pre-release = 0.49.2 + victory points + reinforcement timing + effect gating + captain slot + captain upgrades + attributes)
 
