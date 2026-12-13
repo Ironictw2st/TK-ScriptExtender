@@ -14,6 +14,13 @@ Multiplayer players must use the same version and the same settings: the attribu
 - New grant filter `unit:<key>` = only the battle units with that land unit key (any army a grant binds to), so a mod
   can give an attribute to chosen unit types by script. 190E uses it for Forest Born on three Shanyue units.
 
+### Effect bundles
+
+- `se.frontend.effect_bundle_define(bundle_key, effects)`: rewrites an existing effect bundle record on the
+  new-campaign screen (no campaign needed), e.g. a faction leader's bundle, so the screen lists the new effects.
+  Session only. `se_effect_bundle_info / define / restore` accept a nil faction for this (the global database).
+  `se.frontend.has("frontend_bundles")` tells whether it is available.
+
 ### Other
 
 - The reinforcement natives log their registration only when the hooks are installed.
