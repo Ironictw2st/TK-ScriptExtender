@@ -179,6 +179,11 @@ pub unsafe fn set_field_num(l: *mut LuaState, name: &str, value: f64) {
 /// Compile and run a Lua chunk in the given state, leaving the stack as it was.
 /// Errors (syntax or runtime) are returned as text, never raised into the engine.
 pub unsafe fn run_chunk(l: *mut LuaState, name: &str, src: &str) -> Result<(), String> {
+    run_chunk_with_callback(l, name, src, None)
+}
+
+/// Pass a private native to an embedded chunk without exposing a global switch to mods.
+pub unsafe fn run_chunk_with_callback(l: *mut LuaState, name: &str, src: &str, callback: Option<CFunction>) -> Result<(), String> {
     let api = api().ok_or("lua api missing")?;
     let top = (api.gettop)(l);
     let mut cname = name.as_bytes().to_vec();
@@ -189,7 +194,8 @@ pub unsafe fn run_chunk(l: *mut LuaState, name: &str, src: &str) -> Result<(), S
         (api.settop)(l, top);
         return Err(format!("load failed ({st}): {msg}"));
     }
-    let st = (api.pcall)(l, 0, 0, 0);
+    if let Some(f) = callback { (api.pushcclosure)(l, f, 0); }
+    let st = (api.pcall)(l, callback.is_some() as c_int, 0, 0);
     if st != 0 {
         let msg = to_str(l, -1);
         (api.settop)(l, top);

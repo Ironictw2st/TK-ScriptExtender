@@ -48,6 +48,8 @@ mod dipui;
 mod followup;
 mod fileprobe;
 mod perf;
+mod campaign_perf;
+mod event_rules;
 mod permcache;
 mod profiler;
 mod bundles;
@@ -143,6 +145,10 @@ fn bootstrap() {
     // companions (companion.rs) feed the sync tag, so they load before the version lock is applied
     crash::boot("companion");
     companion::install(base, size);
+    // Validate the event-restriction callers before our permission-cache detours
+    // change two of the surrounding functions covered by the retail signatures.
+    crash::boot("campaign_perf");
+    campaign_perf::install(base);
     build::apply_config();
     crash::boot("autoresolve");
     autoresolve::install_hooks(&table);

@@ -35,8 +35,8 @@ struct Patch {
     name: &'static str,
     cfg_key: &'static str,
     rva: usize,
-    before: [u8; 16],
-    after: [u8; 16],
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -103,7 +103,21 @@ pub fn record_vtable(name: &'static str, rva: usize, got: Option<[u8; 8]>, ok: b
 pub fn record_patch(name: &'static str, cfg_key: &'static str, addr: usize, before: [u8; 16], after: [u8; 16]) {
     with_inv(|i| {
         let rva = addr.wrapping_sub(i.base);
-        i.patches.push(Patch { name, cfg_key, rva, before, after });
+        i.patches.push(Patch { name, cfg_key, rva, before: before.to_vec(), after: after.to_vec() });
+    });
+}
+
+/// Session patches can exceed the 16-byte prologue size. Publish the entire
+/// group together and forget it on reset so subsequent campaigns don't add duplicates.
+pub fn session_patches<'a>(key: &'static str, windows: impl Iterator<Item = (usize, &'a [u8], &'a [u8])>) {
+    with_inv(|i| {
+        i.patches.retain(|p| p.cfg_key != key);
+        for (addr, before, after) in windows {
+            i.patches.push(Patch {
+                name: key, cfg_key: key, rva: addr.wrapping_sub(i.base),
+                before: before.to_vec(), after: after.to_vec(),
+            });
+        }
     });
 }
 
@@ -135,9 +149,9 @@ fn esc(s: &str) -> String {
     o
 }
 
-/// Length of the patched span: last differing byte of the 16 read around `enable()`.
+/// Length of the patched span through the last differing byte.
 fn patched_len(p: &Patch) -> usize {
-    (0..16).rev().find(|&k| p.before[k] != p.after[k]).map(|k| k + 1).unwrap_or(0)
+    p.before.iter().zip(&p.after).rposition(|(before, after)| before != after).map_or(0, |k| k + 1)
 }
 
 fn render() -> String {

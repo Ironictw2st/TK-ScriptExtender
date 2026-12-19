@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Single-player campaign performance
+
+- Added two opt-in settings for the Steam 1.7.2.0 build. `campaign_ai_perf=1` speeds up route
+  searches, zone-of-control updates, plan scoring and task filtering. `campaign_event_rules=1`
+  speeds up event-based unit restriction checks. Both default to off and enter the multiplayer
+  version lock. The optimizations activate only after the first campaign tick confirms single player.
+- Added `se.query.campaign_performance()` to report which groups activated. See the
+  [configuration and testing notes](docs/SCRIPTING.md#single-player-campaign-performance).
+
 ## 0.50.0-beta.3 (candidate, 13 Dec 2026; = 0.50.0-beta.2 + Forest Born + own-retinue grants)
 
 Multiplayer players must use the same version and the same settings: the attribute switches are part of the MP sync tag.

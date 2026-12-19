@@ -137,6 +137,7 @@ unsafe fn ensure_companion_battle(l: *mut LuaState) {
 }
 
 unsafe fn ensure_registered(l: *mut LuaState) {
+    crate::campaign_perf::bind(l);
     ensure_battle_safe(l);
     ensure_attr_battle(l);
     ensure_companion_battle(l);
@@ -174,6 +175,7 @@ unsafe fn ensure_registered(l: *mut LuaState) {
     let _g = crate::crash::enter("lua_gettop_register");
     crate::crash::note_lua_thread();
     crate::pool::register(l);
+    lua::set_global_fn(l, "se_campaign_perf_status", crate::campaign_perf::status);
     crate::companion::register(l);
     LAST_SEEN.store(lu, Ordering::Relaxed);
     log!("registered se_* functions into lua_State {:p}", l);

@@ -155,7 +155,7 @@ extern "system" {
 const BCRYPT_SHA256_ALG_HANDLE: usize = 0x41;
 const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
 
-fn sha256(data: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     let st = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, core::ptr::null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32) };
     (st == 0).then_some(out)

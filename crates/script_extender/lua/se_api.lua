@@ -68,6 +68,14 @@ function se.status()
 	return { state = names[st] or tostring(st), version = v, patches = n }
 end
 
+-- Actual campaign session status for each independent optimization group.
+function se.query.campaign_performance()
+	local f = G("se_campaign_perf_status")
+	if type(f) ~= "function" then return nil, "campaign performance status unavailable" end
+	local base, tasks, rules = f()
+	return { base = base, tasks = tasks, event_rules = rules }
+end
+
 -- se.frontend: cheap checks that work in any Lua state, including the main menu (no cm needed).
 -- se.frontend.available() -> true when the natives are registered and the DLL accepted this exe.
 se.frontend = {}

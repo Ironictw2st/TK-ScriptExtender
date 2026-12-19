@@ -79,8 +79,8 @@ change at the same model tick. The API follows three rules so that it can be use
    or `os.time` to decide a change; use the model's own random functions.
 3. **Both machines must run the same script extender with the same simulation settings.** The
    DLL enforces this through the game's build string, which the multiplayer lobby compares:
-   it always ends up containing the DLL version and a fingerprint of the fifteen settings that can
-   change the simulation — `autoresolve_hooks`, `ai_recruit_cache`, `recruit_perm_cache`,
+   it includes the DLL version and a fingerprint of simulation settings, including
+   `campaign_ai_perf`, `campaign_event_rules`, `autoresolve_hooks`, `ai_recruit_cache`, `recruit_perm_cache`,
    `horde_income`, `horde_income_category`, `ai_recruit_hook`, `followup_hooks`,
    `marriage_inlaws`, `marriage_blood_generations`, `save_chunking`, `duel_power_hook`,
    `prebattle_single_delegate`, `postbattle_single_continue`, `naval_to_land` and
@@ -2451,6 +2451,8 @@ values optionally quoted; an unknown key is logged and ignored.
 | `horde_income` | on | `0` disables the horde income hook (§3.12a) |
 | `horde_income_category` | `1` (MINING) | which income category receives the total, `0..3` |
 | `recruit_perm_cache` | `1` | unit-permission table reuse, see below |
+| `campaign_ai_perf` | `0` | single-player route searches, control counters, scoring and task filtering |
+| `campaign_event_rules` | `0` | single-player lookup of scripted unit restrictions |
 | `ui_recruit_cache_ms` | `5000` (max 30000) | UI recruit-list cache TTL |
 | `ai_recruit_cache` | `0` | diagnostic AI-planner list cache |
 | `file_probe_cache_ms` | `10000` (max 600000) | missing-directory cache for loose-file lookups |
@@ -2493,7 +2495,7 @@ values optionally quoted; an unknown key is logged and ignored.
 | `postbattle_single_continue` | `1` | multiplayer post-battle: one human's Continue clears the post-battle screen for every human (an unmade captive choice falls back to the default); `0` = every human must click Continue |
 | `naval_to_land` | `1` (DLL 0.44.0+) | a battle between armies on water (river or sea), which 3K cannot fight (START disabled, forcing it crashes), is fought as a land battle on the nearest land; mixed coast battles become playable too; `0` = vanilla |
 
-**Fifteen of them are part of the multiplayer version lock** — `autoresolve_hooks`,
+**The multiplayer version lock** includes `campaign_ai_perf`, `campaign_event_rules`, `autoresolve_hooks`,
 `ai_recruit_cache`, `recruit_perm_cache`, `horde_income`, `horde_income_category`,
 `ai_recruit_hook`, `followup_hooks`, `marriage_inlaws`, `marriage_blood_generations`,
 `save_chunking`, `duel_power_hook`, `prebattle_single_delegate`,
@@ -2503,7 +2505,7 @@ default give the same tag, but two players with different values cannot join eac
 
 ### The performance features
 
-These need no script. None of them changes what the game computes.
+The DLL includes the scripts needed for these features.
 
 | cfg key | default | what it does |
 |---|---|---|
@@ -2516,6 +2518,43 @@ These need no script. None of them changes what the game computes.
 
 Measured on a modded late campaign: end turn 76 s -> 45 s (horde income hook made cheap in
 0.32.4) -> about 30 s (permission tables, 0.34); turn 1 went 62 s -> 39 s.
+
+#### Single-player campaign performance
+
+The two experimental options below port the tested examples from the supplied
+`TW3K_Perf_Source` kit. Each defaults to off. To try both, add these lines to the active
+`script_extender.cfg` and restart the game with the updated DLL.
+
+```ini
+campaign_ai_perf=1
+campaign_event_rules=1
+```
+
+Only the **Steam Windows x64 1.7.2.0** build with matching code is supported. Load the
+extender before entering the campaign. The embedded listener resets at the front end and
+on a new session, skips battle scripts and waits for the live model to confirm single player
+at the first campaign tick. Multiplayer and an unknown session type leave the optimizations
+off. No separate mod pack or change to the game executable is required.
+
+Check `se.query.campaign_performance()` or the `campaign performance` lines in
+`script_extender.log` after that tick. Each field reports `1` for active, `0` for off or
+a negative value for a failed check or patch operation.
+
+| Field | Enabled by | Work affected |
+|---|---|---|
+| `base` | `campaign_ai_perf` | 54 changes to pathfinding, movement ranges, control counters and plan scoring. Bridges, ties and random draws retain the engine's rules. |
+| `tasks` | `campaign_ai_perf` with `base` active | 15 scratch clears and six sections of the ordered task filter. A conflict here leaves the base group available. |
+| `event_rules` | `campaign_event_rules` | Reads scripted recruitment restrictions. Two verified unit checks can index 24 to 1,048,576 rules. Other queries use one scan. Existing permission tables and planner settings are independent. |
+
+Leave `campaign_event_rules=0` if another native mod changes restriction keys in place or
+reorders rows. Normal scripted unlocks, appends, loads and manager destruction are handled.
+On a negative status, check the log and disable the affected option. If the log reports
+`RESET FAILED`, restart the game before continuing or joining multiplayer.
+
+Offline checks compare individual engine operations. Whole-turn savings still need a live
+campaign measurement. Use the same pre-turn save and mod order, restart between configuration
+changes and compare off/on/on/off runs. Check paths, assignments and recruitment after unlocks
+and reloads before comparing the time from End Turn to regained control.
 
 ### Reading the numbers from a script
 

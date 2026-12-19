@@ -180,6 +180,10 @@ pub fn sync_tag() -> String {
         feed(&config_value(key).unwrap_or_default());
     }
     // effective values, so "key absent" and "key = its default" give the same tag
+    for (key, enabled) in crate::campaign_perf::settings() {
+        feed(key);
+        feed(if enabled { "1" } else { "0" });
+    }
     let (income_on, income_category) = crate::income::effective();
     feed("horde_income");
     feed(if income_on { "1" } else { "0" });
@@ -240,6 +244,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "autoresolve_hooks", "horde_income", "horde_income_category", "ai_recruit_hook", "followup_hooks",
     "marriage_inlaws", "marriage_blood_generations", "victory_points", "victory_points_diag", "victory_points_bar",
     "ui_recruit_cache_ms", "ai_recruit_cache", "recruit_perm_cache", "file_probe_cache_ms",
+    "campaign_ai_perf", "campaign_event_rules",
     "diag_diplomacy", "diag_crash", "save_chunking", "duel_power_hook", "prebattle_single_delegate", "postbattle_single_continue",
     "naval_to_land", "followup_respond_hook", "ceo_ui_refresh", "audio", "ui_dev_loader", "dev_cv_eval", "dev_complete_tech", "engine_crash_guards",
     "cai_null_guard", "battle_xform_fast", "siege_odds_gate", "siege_odds_bands", "siege_force_assault",
