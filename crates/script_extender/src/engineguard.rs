@@ -767,6 +767,55 @@ unsafe fn install_payload_walk(base: usize) -> Result<(), String> {
     crate::freeze::enable_detour("guard_payload_walk", "engine_crash_guards", target, d)
 }
 
+// ---- voice file lookup with a key that is really a text ----------------------------------------
+// Crash exe+0x6612c1 (report 1584593720920117268, 10 + 21 Dec 2026, End Turn). effect.advice(text)
+// plays "Advisor/<text>.wem": FUN_14079b730(audio io, path) "does this voice file exist" resolves
+// <game>/Audio/Wwise/<path>, and the path normaliser FUN_1406b16e0 copies it into a 0x800 byte
+// stack buffer with no length check. From 0x808 characters on, its saved r14 (the string pool the
+// caller uses next) is text. The Gathering : Sandbox joins its queued messages into one advice of
+// up to ~2000 characters. The detour answers "no such file" for a path no file can have; the
+// advice text itself is still shown. UI / audio only, both callers handle a missing file.
+const VOICE_EXISTS_RVA: usize = 0x79b730;
+/// sub rsp,28h; lea r8,[rip+369763dh]; call FUN_14079b750
+const VOICE_EXISTS_ANCHOR: [u8; 16] = [0x48, 0x83, 0xec, 0x28, 0x4c, 0x8d, 0x05, 0x3d, 0x76, 0x69, 0x03, 0xe8, 0x10, 0x00, 0x00, 0x00];
+/// Leaves half of the engine's buffer for the game folder and "Audio/Wwise/".
+const VOICE_PATH_MAX: usize = 0x400;
+type VoiceExists = unsafe extern "C" fn(P, P) -> u8;
+static VOICE_EXISTS: OnceLock<GenericDetour<VoiceExists>> = OnceLock::new();
+static VOICE_HITS: AtomicU64 = AtomicU64::new(0);
+static LOGGED_VOICE: AtomicU32 = AtomicU32::new(0);
+
+/// Length of a CA::String {u32 len, u32 cap, ptr}: tag 8 in the pointer's top nibble = stored
+/// inline, length in the next nibble (FUN_140674190).
+fn ca_string_len(len: u32, ptr: u64) -> usize {
+    if ptr >> 60 == 8 { ((ptr >> 56) & 0xf) as usize } else { len as usize }
+}
+
+unsafe extern "C" fn voice_exists_detour(io: P, path: P) -> u8 {
+    let Some(h) = VOICE_EXISTS.get() else { return 0 };
+    if !path.is_null() {
+        let len = ca_string_len(core::ptr::read_unaligned(path as *const u32), core::ptr::read_unaligned((path as usize + 8) as *const u64));
+        if len > VOICE_PATH_MAX {
+            let n = VOICE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if crate::chatty(&LOGGED_VOICE, 5) {
+                log!("engine guard: voice file name of {len} characters (#{n}); treated as no voice file");
+            }
+            return 0;
+        }
+    }
+    h.call(io, path)
+}
+
+unsafe fn install_voice_path(base: usize) -> Result<(), String> {
+    let target = base + VOICE_EXISTS_RVA;
+    if bytes_at::<16>(target) != Some(VOICE_EXISTS_ANCHOR) { return Err(format!("bytes at {target:#x} differ")); }
+    let f: VoiceExists = core::mem::transmute(target);
+    let d = GenericDetour::new(f, voice_exists_detour).map_err(|e| e.to_string())?;
+    let _ = VOICE_EXISTS.set(d);
+    let d = VOICE_EXISTS.get().ok_or("detour not stored")?;
+    crate::freeze::enable_detour("guard_voice_path", "engine_crash_guards", target, d)
+}
+
 // ---- move_to_faction_and_make_recruited with a faction key that does not exist -----------------
 // Crash exe+0x17c60d0 (Batch1104 MoveToFaction, 3-5 Nov; Batch1112 threads 1570313732217766004 /
 // 1570353268746489960, 5 identical reports on SE 0.48.0). FUN_1415ec970 (the engine routine behind
@@ -1058,7 +1107,7 @@ pub fn install(t: &Table) {
     BASE.store(base, Ordering::Relaxed);
     // SAFETY: every guard verifies its bytes first and writes only with other threads frozen.
     unsafe {
-        let steps: [(&str, unsafe fn(usize) -> Result<(), String>); 15] = [
+        let steps: [(&str, unsafe fn(usize) -> Result<(), String>); 16] = [
             ("inactive_string", install_inactive_string),
             ("ceo_owner", install_ceo_owner),
             ("text_font", install_font),
@@ -1074,6 +1123,7 @@ pub fn install(t: &Table) {
             ("battle_building", install_battle_building),
             ("siege_leave", install_siege_leave),
             ("battle_reader", install_battle_reader),
+            ("voice_path", install_voice_path),
         ];
         let mut ok = Vec::new();
         for (name, f) in steps {
@@ -1093,7 +1143,7 @@ pub unsafe fn register(l: *mut LuaState) {
 
 fn info() -> String {
     format!(
-        "inactive_string={};inactive_string_hits={};ceo_owner={};ceo_owner_hits={};text_font={};building_browser={};building_browser_hits={};weak_lock_hits={};clear_selection={};clear_selection_hits={};phase_record={};phase_record_hits={};payload_walk={};payload_walk_hits={};move_faction={};move_faction_hits={};cco_list_walk={};cco_list_walk_hits={};garrison_holder={};garrison_holder_hits={};ui_expr={};ui_expr_hits={};battle_building={};battle_building_hits={};siege_leave={};siege_leave_hits={};battle_reader={};battle_reader_hits={}",
+        "inactive_string={};inactive_string_hits={};ceo_owner={};ceo_owner_hits={};text_font={};building_browser={};building_browser_hits={};weak_lock_hits={};clear_selection={};clear_selection_hits={};phase_record={};phase_record_hits={};payload_walk={};payload_walk_hits={};move_faction={};move_faction_hits={};cco_list_walk={};cco_list_walk_hits={};garrison_holder={};garrison_holder_hits={};ui_expr={};ui_expr_hits={};battle_building={};battle_building_hits={};siege_leave={};siege_leave_hits={};battle_reader={};battle_reader_hits={};voice_path={};voice_path_hits={}",
         INACTIVE.get().is_some_and(|d| d.is_enabled()) as u8, INACTIVE_HITS.load(Ordering::Relaxed),
         CEO_OWNER.get().is_some_and(|d| d.is_enabled()) as u8, CEO_OWNER_HITS.load(Ordering::Relaxed),
         FONT_PATCHED.load(Ordering::Relaxed) as u8,
@@ -1108,6 +1158,7 @@ fn info() -> String {
         crate::crash::aca_installed() as u8, crate::crash::ACA_HITS.load(Ordering::Relaxed),
         crate::crash::siege_leave_installed() as u8, crate::crash::SIEGE_HITS.load(Ordering::Relaxed),
         crate::crash::battle_reader_installed() as u8, crate::crash::READER_HITS.load(Ordering::Relaxed),
+        VOICE_EXISTS.get().is_some_and(|d| d.is_enabled()) as u8, VOICE_HITS.load(Ordering::Relaxed),
     )
 }
 
@@ -1210,6 +1261,19 @@ unsafe extern "C" fn se_engine_guards_selftest(l: *mut LuaState) -> c_int {
     } else {
         ok = false;
         lines.push("payload_walk: not installed".into());
+    }
+    if VOICE_EXISTS.get().is_some_and(|d| d.is_enabled()) {
+        // {len, cap, ptr}: the detour must answer before anything reads the (null) io or text
+        let long: [u64; 2] = [0x0000_07c0_0000_07c0, 0];
+        let f: VoiceExists = core::mem::transmute(base + VOICE_EXISTS_RVA);
+        let h0 = VOICE_HITS.load(Ordering::Relaxed);
+        let r = f(core::ptr::null_mut(), long.as_ptr() as P);
+        let pass = r == 0 && VOICE_HITS.load(Ordering::Relaxed) == h0 + 1;
+        ok &= pass;
+        lines.push(format!("voice_path: overlong name answered no={pass}"));
+    } else {
+        ok = false;
+        lines.push("voice_path: not installed".into());
     }
     // move_faction: the jump is in place (calling the move routine needs a live character)
     // A guard switched off in the cfg is reported, not failed (its own switch exists for that).
@@ -1730,6 +1794,15 @@ mod tests {
 #[cfg(test)]
 mod vt_tests {
     use super::*;
+
+    #[test]
+    fn ca_string_lengths() {
+        // from the 21 Dec dump: "Advisor/<message>.wem" on the heap, ".wem" inline
+        assert_eq!(ca_string_len(0x7c0, 0x0000_0193_3dcf_1550), 0x7c0);
+        assert_eq!(ca_string_len(0x6d65_772e, 0x8400_0000_0000_0000), 4);
+        assert!(0x7c0 > VOICE_PATH_MAX);
+    }
+
     #[test]
     fn vt_stub_layout() {
         for v in VT_SITES.iter() {

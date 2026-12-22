@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.49.3 (22 Dec 2026; = 0.49.2 + two crash fixes)
+
+Tested in game on 22 Dec: start to the main menu, a new campaign, a 2,021-character advice text, and one End Turn with
+The Gathering : Sandbox, where the guard caught 13 more over-long messages. No crash.
+
+- **Launch hang**: the game could freeze at startup while the extender was patching it. The other threads are
+  suspended for each patch, and one of them could be holding the memory allocator's lock that the patching itself
+  needs (`retour` allocates while it enables a detour). The extender now takes that lock before suspending anything
+  (`freeze.rs`). A stress test hangs the old code and passes with the fix; the player report that led here had no
+  dump, so it is the likely cause of that hang, not a proven one.
+- **End Turn crash with very long advice texts** (exe+0x6612C1, seen with The Gathering : Sandbox): new engine guard
+  `voice_path` (`se.diag.engine_guards()`: `voice_path`, `voice_path_hits`; off with `engine_crash_guards=0`). The
+  message is still shown; only the search for a matching voice file is skipped.
+
 ## 0.49.2 (29 Nov 2026; = 0.49.1 + creator node-icon fix)
 
 Tested in game on 29 Nov (190E creator test builds with the test DLL 4fe26f76, the same code).
