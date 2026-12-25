@@ -83,8 +83,8 @@ change at the same model tick. The API follows three rules so that it can be use
    `campaign_ai_perf`, `campaign_event_rules`, `autoresolve_hooks`, `ai_recruit_cache`, `recruit_perm_cache`,
    `horde_income`, `horde_income_category`, `ai_recruit_hook`, `followup_hooks`,
    `marriage_inlaws`, `marriage_blood_generations`, `save_chunking`, `duel_power_hook`,
-   `prebattle_single_delegate`, `postbattle_single_continue`, `naval_to_land` and
-   `followup_respond_hook`
+   `prebattle_single_delegate`, `postbattle_single_continue`, `naval_to_land`,
+   `followup_respond_hook` and `map_region_bits`
    (`script_extender.cfg` text may use `{version}`
    and `{sync}`; text without both gets ` [se <version>.<sync>]` appended; without cfg text the game's
    own string is extended; `se.modify.build_number` cannot remove it). A player without the
@@ -2494,12 +2494,13 @@ values optionally quoted; an unknown key is logged and ignored.
 | `prebattle_single_delegate` | `1` | multiplayer pre-battle: one human's Delegate (autoresolve) vote counts for every human in the battle; `0` = every human must click Delegate |
 | `postbattle_single_continue` | `1` | multiplayer post-battle: one human's Continue clears the post-battle screen for every human (an unmade captive choice falls back to the default); `0` = every human must click Continue |
 | `naval_to_land` | `1` (DLL 0.44.0+) | a battle between armies on water (river or sea), which 3K cannot fight (START disabled, forcing it crashes), is fought as a land battle on the nearest land; mixed coast battles become playable too; `0` = vanilla |
+| `map_region_bits` | `9` | experimental: `10` reads campaign-map area keys as `region \| area << 10` (up to 1023 regions, 63 areas per region; the exe splits the key in ~85 functions and keeps 512x512 AI region-pair tables, all rewritten; inject before a campaign loads) for maps whose map_data / hlp_data were written that way; `9` = vanilla (511 regions). Must match the map |
 
 **The multiplayer version lock** includes `campaign_ai_perf`, `campaign_event_rules`, `autoresolve_hooks`,
 `ai_recruit_cache`, `recruit_perm_cache`, `horde_income`, `horde_income_category`,
 `ai_recruit_hook`, `followup_hooks`, `marriage_inlaws`, `marriage_blood_generations`,
 `save_chunking`, `duel_power_hook`, `prebattle_single_delegate`,
-`postbattle_single_continue`, `naval_to_land` and `followup_respond_hook`. The DLL
+`postbattle_single_continue`, `naval_to_land`, `followup_respond_hook` and `map_region_bits`. The DLL
 hashes their *effective* values into the build string, so an absent key and an explicitly written
 default give the same tag, but two players with different values cannot join each other (§1).
 

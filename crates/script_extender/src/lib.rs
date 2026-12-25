@@ -69,6 +69,8 @@ mod battlefix;
 mod attributes;
 mod reinforce;
 mod victory;
+mod regions;
+mod region_sites;
 mod status;
 
 static SELF_HMODULE: AtomicUsize = AtomicUsize::new(0);
@@ -200,6 +202,8 @@ fn bootstrap() {
     ainudge::install_equipment(&table);
     ainudge::install_court(&table);
     ainudge::install_preset_diag(&table);
+    crash::boot("regions");
+    regions::install(&table);
     crash::boot("hook");
     if !hook::install(&table) {
         // without lua_gettop no Lua state ever gets the API: not "ready"

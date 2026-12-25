@@ -235,6 +235,9 @@ pub fn sync_tag() -> String {
     feed(&crate::marriage::generations().to_string());
     // companion DLLs (companion.rs): their simulation keys, sorted
     crate::companion::feed_sync(&mut feed);
+    // a map keyed `region | area << 10` read with 9-bit masks plans AI moves against the wrong regions
+    feed("map_region_bits");
+    feed(&crate::regions::bits().to_string());
     format!("{:04x}", (h ^ (h >> 16)) & 0xffff)
 }
 
@@ -254,6 +257,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "battle_ranged_melee_targets", "battle_ranged_spread_targets",
     "attr_steady_ranks", "attr_oathbound", "attr_forest_born", "attr_expendable",
     "captain_retinue", "companions",
+    "map_region_bits",
 ];
 
 /// Campaign-AI nudge switches: install the detours unless the key is "0" (default on; the nudges stay inert at strength 1.0 until the MCT values reach them). In the sync tag.
